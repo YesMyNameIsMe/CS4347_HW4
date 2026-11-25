@@ -1,0 +1,16 @@
+body { font-family: system-ui, sans-serif; margin: 0; color: #222; }
+nav { display: flex; gap: 1rem; align-items: center; padding: .6rem 1rem; background: #eef1f5; border-bottom: 1px solid #ccd; }
+nav strong { margin-right: auto; }
+main { max-width: 720px; margin: 1.5rem auto; padding: 0 1rem; }
+form { display: flex; flex-direction: column; gap: .8rem; }
+label { display: flex; flex-direction: column; gap: .25rem; font-size: .9rem; flex: 1; }
+label.inline { flex-direction: row; align-items: center; gap: .4rem; display: inline-flex; margin-right: 1rem; }
+input, select { padding: .45rem; font-size: 1rem; }
+button { padding: .5rem .9rem; font-size: 1rem; cursor: pointer; align-self: flex-start; }
+fieldset { display: flex; flex-direction: column; gap: .6rem; border: 1px solid #ccd; }
+.row { display: flex; gap: .6rem; align-items: flex-end; }
+.row input { flex: 1; }
+.error { color: #b00020; font-size: .85rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #ccd; padding: .45rem; text-align: left; vertical-align: top; }
+th { background: #f6f7f9; width: 11rem; }
