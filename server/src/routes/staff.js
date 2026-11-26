@@ -1,6 +1,13 @@
 import express from 'express';
-import { processCheckout, processReturn } from '../queries.js';
-import { getOverdueReport } from '../queries.js';
+import { 
+  processCheckout, 
+  processReturn, 
+  getOverdueReport,
+  getLoanMonths,
+  getTopTitles,
+  getGenres,
+  getGenreLoans
+} from '../queries.js';
 
 const router = express.Router();
 
@@ -38,6 +45,30 @@ router.get('/reports/overdue', async (req, res) => {
     console.error("Report error:", error);
     res.status(500).json({ error: 'Failed to generate overdue report' });
   }
+});
+
+// Get available months for the dropdown
+router.get('/reports/loan-months', async (req, res) => {
+  try { res.json(await getLoanMonths()); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Get top 10 titles for a specific month
+router.get('/reports/top-titles', async (req, res) => {
+  try { res.json(await getTopTitles(req.query.month)); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Get available genres for the dropdown
+router.get('/genres', async (req, res) => {
+  try { res.json(await getGenres()); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// Get loans per membership type for a specific genre
+router.get('/reports/genre-loans', async (req, res) => {
+  try { res.json(await getGenreLoans(req.query.genre)); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 export default router;

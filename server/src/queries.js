@@ -334,15 +334,26 @@ export async function getPatronLoanHistory(cardNo, page = 1) {
 // ==========================================
 
 export async function getTitleStatus(cardNo, catalogId) {
-  // Checks if the patron already has this item checked out, on hold, or actively streaming/downloaded
-  const [loans] = await pool.query(`SELECT 1 FROM LOAN WHERE Card_no = ? AND Catalog_id = ? AND Return_date IS NULL`, [cardNo, catalogId]);
-  const [holds] = await pool.query(`SELECT 1 FROM RESERVATION WHERE Card_no = ? AND Catalog_id = ? AND Status IN ('Pending', 'Ready')`, [cardNo, catalogId]);
-  const [digital] = await pool.query(`SELECT 1 FROM DIGITAL_ACCESS WHERE Card_no = ? AND Catalog_id = ? AND (End_date IS NULL OR End_date >= CURDATE())`, [cardNo, catalogId]);
-  
+  // Get active hold details
+  const [holds] = await pool.query(`
+    SELECT Status AS status, 
+           DATE_FORMAT(Date_placed, '%Y-%m-%d') AS datePlaced 
+    FROM RESERVATION 
+    WHERE Card_no = ? AND Catalog_id = ? AND Status IN ('Pending', 'Ready')
+  `, [cardNo, catalogId]);
+
+  // Get active digital access details
+  const [digital] = await pool.query(`
+    SELECT DATE_FORMAT(Start_date, '%Y-%m-%d') AS startDate, 
+           DATE_FORMAT(End_date, '%Y-%m-%d') AS endDate 
+    FROM DIGITAL_ACCESS 
+    WHERE Card_no = ? AND Catalog_id = ? AND (End_date IS NULL OR End_date >= CURDATE())
+  `, [cardNo, catalogId]);
+
+  // Return the exact structure expected by MaterialDetail.jsx
   return {
-    hasActiveLoan: loans.length > 0,
-    hasActiveHold: holds.length > 0,
-    hasActiveDigital: digital.length > 0
+    hold: holds.length > 0 ? holds[0] : null,
+    access: digital.length > 0 ? digital[0] : null
   };
 }
 
@@ -404,7 +415,7 @@ export async function startDigitalAccess(cardNo, catalogId) {
 export async function endDigitalAccess(cardNo, catalogId, startDate) {
   await pool.query(`
     UPDATE DIGITAL_ACCESS 
-    SET End_date = CURDATE() 
+    SET End_date = CURDATE() - INTERVAL 1 DAY 
     WHERE Card_no = ? AND Catalog_id = ? AND Start_date = ?
   `, [cardNo, catalogId, startDate]);
 }
@@ -467,4 +478,55 @@ export async function getOverdueReport(page = 1) {
     totalPages: Math.ceil(total / limit) || 1,
     data: dataRows
   };
+}
+
+export async function getLoanMonths() {
+  const [rows] = await pool.query(`
+    SELECT DATE_FORMAT(MIN(Checkout_date), '%Y-%m') AS first,
+           DATE_FORMAT(MAX(Checkout_date), '%Y-%m') AS last
+    FROM LOAN
+  `);
+  return rows[0];
+}
+
+export async function getTopTitles(month) {
+  const [rows] = await pool.query(`
+    SELECT m.Catalog_id AS catalogId, m.Title AS title, m.Material_type AS type, m.Genre AS genre, 
+           COUNT(l.Loan_id) AS loans
+    FROM LOAN l
+    JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
+    WHERE DATE_FORMAT(l.Checkout_date, '%Y-%m') = ?
+    GROUP BY m.Catalog_id, m.Title, m.Material_type, m.Genre
+    ORDER BY loans DESC, m.Title ASC
+    LIMIT 10
+  `, [month]);
+  
+  return { month, data: rows };
+}
+
+export async function getGenres() {
+  const [rows] = await pool.query(`
+    SELECT Genre AS genre, COUNT(*) AS titles
+    FROM MATERIAL
+    WHERE Genre IS NOT NULL AND Genre != ''
+    GROUP BY Genre
+    ORDER BY Genre ASC
+  `);
+  return rows;
+}
+
+export async function getGenreLoans(genre) {
+  const [rows] = await pool.query(`
+    SELECT p.Membership_type AS membershipType, COUNT(l.Loan_id) AS loans
+    FROM LOAN l
+    JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
+    JOIN PATRON p ON l.Card_no = p.Card_no
+    WHERE m.Genre = ?
+    GROUP BY p.Membership_type
+    ORDER BY loans DESC
+  `, [genre]);
+  
+  const total = rows.reduce((sum, r) => sum + Number(r.loans), 0);
+  
+  return { total, data: rows };
 }

@@ -81,7 +81,7 @@ router.delete('/holds/:catalogId/:datePlaced', async (req, res) => {
 });
 
 // Borrow an E-Book or Start a Stream
-router.post('/digital/start', async (req, res) => {
+router.post('/digital/borrow', async (req, res) => {
   try {
     await startDigitalAccess(req.session.user.id, req.body.catalogId);
     res.json({ message: 'Digital access started successfully' });
