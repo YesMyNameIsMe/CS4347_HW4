@@ -9,9 +9,9 @@ React (Vite) client + Node/Express API + MySQL. Two roles: **patron** and **staf
 | Duplicate e-mails rejected by the **database** | `UNIQUE uq_patron_email` in `schema.sql`. The API does no "does it exist?" pre-check; it inserts and turns MySQL error 1062 into a 409 (`server/src/routes/auth.js`). The collation is case-insensitive, so `A@x.com` = `a@x.com`. |
 | Passwords stored only as salted hashes | bcrypt (`bcryptjs`, random salt per password, cost 10) in `PATRON.Password_hash` / `STAFF.Password_hash` |
 | Staff accounts created by the load step | `server/scripts/seed-accounts.js` (`npm run seed`) |
-| Two roles | login role selector; `requireRole()` middleware returns 403 when a patron calls a staff endpoint or vice versa |
+| Two roles | login role selector; a session check at the top of `routes/staff.js` and `routes/patron.js` returns 403 when a patron calls a staff endpoint or vice versa |
 
-Other details: a registration is one transaction (ZIP_CODE row, PATRON row, PATRON_PHONE rows); a bad membership type is caught by the foreign key; the session is a signed JWT in an HttpOnly cookie; every login failure returns the same message; all SQL is parameterized.
+Other details: a registration is one transaction (ZIP_CODE row, PATRON row, PATRON_PHONE rows); a bad membership type is caught by the foreign key; the session is a signed `cookie-session` cookie (HttpOnly, SameSite=Lax, secret from `SESSION_SECRET`); every login failure returns the same message; all SQL is parameterized.
 
 ## B5: reservations and digital access
 | Requirement | How it works |
@@ -52,7 +52,7 @@ Needs Node 18+ and MySQL 8 with the schema and data already loaded.
 2. **API.**
    ```
    cd server
-   copy .env.example .env      # then edit .env: DB_USER, DB_PASSWORD
+   copy .env.example .env      # then edit .env: DB_USER, DB_PASSWORD, SESSION_SECRET
    npm install
    npm run seed                # creates staff logins (+ patrons 1-20), prints credentials
    npm start                   # http://localhost:4000

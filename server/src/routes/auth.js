@@ -1,6 +1,7 @@
 import express from 'express';
-import bcrypt from 'bcrypt';
+import bcrypt from 'bcryptjs';
 import { getPatronByEmail, getStaffByEmail, createPatron } from '../queries.js';
+import { validateRegistration } from '../validate.js';
 
 const router = express.Router();
 
@@ -26,7 +27,8 @@ router.post('/login', async (req, res) => {
       user = await getPatronByEmail(email);
     }
     
-    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
+    // Accounts with no password yet (bulk-loaded patrons) get the same generic error.
+    if (!user || !user.Password_hash || typeof password !== 'string') return res.status(401).json({ error: 'Invalid credentials' });
 
     const match = await bcrypt.compare(password, user.Password_hash);
     if (!match) return res.status(401).json({ error: 'Invalid credentials' });
@@ -52,24 +54,27 @@ router.post('/logout', (req, res) => {
 
 // 4. Register
 router.post('/register', async (req, res) => {
+  const { errors, value } = validateRegistration(req.body);
+  if (Object.keys(errors).length) {
+    return res.status(400).json({ error: 'Please fix the highlighted fields.', fields: errors });
+  }
   try {
-    const { fname, lname, email, password, street, zip, membershipType } = req.body;
-    
-    const existing = await getPatronByEmail(email);
-    if (existing) return res.status(400).json({ error: 'Email already registered' });
+    const passwordHash = await bcrypt.hash(value.password, 10);
+    const { password, ...rest } = value;
+    // No "does this e-mail exist?" check: the UNIQUE constraint decides (error 1062).
+    const id = await createPatron({ ...rest, passwordHash });
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    
-    const newId = await createPatron({
-      fname, lname, email, passwordHash, street, zip, membershipType
-    });
-
-    res.status(201).json({ message: 'Registration successful', id: newId });
+    const user = { id, name: value.fname, role: 'patron' };
+    req.session.user = user;               // log the new patron in
+    res.status(201).json({ user });
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') {
-      return res.status(400).json({ error: 'Email already exists' });
+      return res.status(409).json({ error: 'That e-mail is already registered.', fields: { email: 'Already registered' } });
     }
-    console.error("Registration error:", error);
+    if (error.code === 'ER_NO_REFERENCED_ROW_2') {   // membership type not in MEMBERSHIP_TYPE
+      return res.status(400).json({ error: 'Unknown membership type.', fields: { membershipType: 'Choose a listed type' } });
+    }
+    console.error('Registration error:', error);
     res.status(500).json({ error: 'Database error during registration' });
   }
 });

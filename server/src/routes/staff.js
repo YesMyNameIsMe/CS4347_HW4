@@ -11,6 +11,13 @@ import {
 
 const router = express.Router();
 
+// Server-side role check: the client redirect is only cosmetic.
+router.use((req, res, next) => {
+  if (!req.session?.user) return res.status(401).json({ error: 'Please log in.' });
+  if (req.session.user.role !== 'staff') return res.status(403).json({ error: 'Staff only.' });
+  next();
+});
+
 router.post('/checkout', async (req, res) => {
   try {
     const { catalogId, copyNo, cardNo } = req.body;

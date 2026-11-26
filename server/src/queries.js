@@ -200,12 +200,53 @@ export async function getStaffByEmail(email) {
   return rows[0];
 }
 
-export async function createPatron({ fname, lname, email, passwordHash, street, zip, membershipType }) {
-  const [result] = await pool.query(`
-    INSERT INTO PATRON (Fname, Lname, Email, Password_hash, Street, Zip, Membership_type, Join_date)
-    VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE())
-  `, [fname, lname, email, passwordHash, street, zip, membershipType]);
-  return result.insertId;
+// B1: one transaction = ZIP_CODE row (if new), PATRON row, PATRON_PHONE rows.
+// Duplicate e-mail is rejected by the UNIQUE constraint (error 1062), not by a pre-check.
+export async function createPatron({ fname, lname, email, passwordHash, street, city, zip, state, membershipType, phones }) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // Keep an existing ZIP's city/state; only add the row when the ZIP is new.
+    await conn.query(
+      `INSERT INTO ZIP_CODE (Zip, City, State) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE Zip = Zip`,
+      [zip, city, state]);
+
+    const [result] = await conn.query(`
+      INSERT INTO PATRON (Fname, Lname, Email, Password_hash, Street, Zip, Membership_type, Join_date)
+      VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE())
+    `, [fname, lname, email, passwordHash, street, zip, membershipType]);
+    const cardNo = result.insertId;
+
+    await conn.query(
+      `INSERT INTO PATRON_PHONE (Card_no, Phone) VALUES ?`,
+      [phones.map((p) => [cardNo, p])]);
+
+    await conn.commit();
+    return cardNo;
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function getMembershipTypes() {
+  const [rows] = await pool.query(`
+    SELECT Membership_type AS name, Max_loans AS maxLoans,
+           Loan_period_days AS loanPeriodDays, Daily_fine_rate AS dailyFineRate
+    FROM MEMBERSHIP_TYPE
+    ORDER BY Membership_type
+  `);
+  return rows;
+}
+
+export async function getZip(zip) {
+  const [rows] = await pool.query(
+    `SELECT City AS city, State AS state FROM ZIP_CODE WHERE Zip = ?`, [zip]);
+  return rows[0];
 }
 
 // ==========================================

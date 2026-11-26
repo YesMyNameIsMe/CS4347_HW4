@@ -1,10 +1,9 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import cookieParser from 'cookie-parser';
-import { attachUser } from './auth.js';
 import publicRoutes from './routes/public.js';
 import authRoutes from './routes/auth.js';
 import patronRoutes from './routes/patron.js';
@@ -13,16 +12,25 @@ import cookieSession from 'cookie-session';
 
 const app = express();
 
+// Session secret comes from the environment, never from source control.
+let sessionSecret = process.env.SESSION_SECRET;
+if (!sessionSecret) {
+  if (process.env.NODE_ENV === 'production') throw new Error('SESSION_SECRET must be set in production.');
+  sessionSecret = crypto.randomBytes(32).toString('hex');
+  console.warn('SESSION_SECRET not set: using a random one (logins reset on restart).');
+}
+
 app.use(cookieSession({
   name: 'session',
-  keys: ['library-secret-key'], // Signs the cookie so it can't be tampered with
-  maxAge: 24 * 60 * 60 * 1000   // 24 hours
+  keys: [sessionSecret],                          
+  maxAge: 24 * 60 * 60 * 1000,                    
+  httpOnly: true,                                 
+  sameSite: 'lax',
+  secure: process.env.NODE_ENV === 'production',
 }));
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '10kb' }));
-app.use(cookieParser());
-app.use(attachUser);
 
 app.use('/api', publicRoutes);
 app.use('/api/auth', authRoutes);
@@ -46,4 +54,3 @@ app.use((err, _req, res, _next) => {
 
 const port = Number(process.env.PORT || 4000);
 app.listen(port, () => console.log(`API listening on http://localhost:${port}`));
-

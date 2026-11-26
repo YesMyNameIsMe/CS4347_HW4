@@ -1,5 +1,5 @@
 import express from 'express';
-import { searchCatalog, getMaterialDetails } from '../queries.js';
+import { searchCatalog, getMaterialDetails, getMembershipTypes, getZip } from '../queries.js';
 
 const router = express.Router();
 
@@ -35,6 +35,20 @@ router.get('/catalog/:id', async (req, res) => {
     console.error("Material detail error:", error);
     res.status(500).json({ error: 'Database error' });
   }
+});
+
+// Used by the registration page.
+router.get('/membership-types', async (_req, res) => {
+  try { res.json(await getMembershipTypes()); }
+  catch (e) { console.error(e); res.status(500).json({ error: 'Database error' }); }
+});
+
+router.get('/zip/:zip', async (req, res) => {
+  try {
+    const z = await getZip(req.params.zip);
+    if (!z) return res.status(404).json({ error: 'Unknown ZIP' });
+    res.json(z);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'Database error' }); }
 });
 
 export default router;
