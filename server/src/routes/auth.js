@@ -27,10 +27,13 @@ router.post('/login', async (req, res) => {
       user = await getPatronByEmail(email);
     }
     
-    // Accounts with no password yet (bulk-loaded patrons) get the same generic error.
-    if (!user || !user.Password_hash || typeof password !== 'string') return res.status(401).json({ error: 'Invalid credentials' });
+// Reject immediately if the user doesn't exist or has no password hash
+    if (!user || !user.Password_hash) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
 
     const match = await bcrypt.compare(password, user.Password_hash);
+    
     if (!match) return res.status(401).json({ error: 'Invalid credentials' });
 
     const sessionUser = { id: user.id, name: user.name, role: user.role };

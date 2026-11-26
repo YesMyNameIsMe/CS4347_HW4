@@ -1,4 +1,5 @@
 import { pool } from './db.js';
+import { ACTIVE_ACCESS } from './sql.js';
 
 // ==========================================
 // PUBLIC CATALOG QUERIES
@@ -10,16 +11,34 @@ export async function searchCatalog(filters, limit, offset) {
     SELECT m.Catalog_id, m.Title, m.Pub_year, m.Genre, m.Language, m.Material_type,
            GROUP_CONCAT(DISTINCT cr.Name SEPARATOR ', ') AS Creators,
            b.ISBN,
-           (EXISTS (
-              SELECT 1 FROM COPY c 
-              WHERE c.Catalog_id = m.Catalog_id AND c.Status = 'Available'
-            ) OR m.Material_type IN ('EBook', 'Streaming')) AS Available_Now
+           (
+             EXISTS (
+               SELECT 1 FROM COPY c 
+               WHERE c.Catalog_id = m.Catalog_id AND c.Status = 'Available'
+             ) 
+             OR EXISTS (
+               SELECT 1 FROM EBOOK e 
+               WHERE e.Catalog_id = m.Catalog_id AND e.Num_licenses > (
+                 SELECT COUNT(*) FROM DIGITAL_ACCESS da 
+                 WHERE da.Catalog_id = m.Catalog_id AND ${ACTIVE_ACCESS}
+               )
+             )
+             OR EXISTS (
+               SELECT 1 FROM STREAMING_TITLE st 
+               WHERE st.Catalog_id = m.Catalog_id AND st.Max_streams > (
+                 SELECT COUNT(*) FROM DIGITAL_ACCESS da 
+                 WHERE da.Catalog_id = m.Catalog_id AND ${ACTIVE_ACCESS}
+               )
+             )
+           ) AS Available_Now
     FROM MATERIAL m
     LEFT JOIN MATERIAL_CREATOR mc ON m.Catalog_id = mc.Catalog_id
     LEFT JOIN CREATOR cr ON mc.Creator_id = cr.Creator_id
     LEFT JOIN BOOK b ON m.Catalog_id = b.Catalog_id
     WHERE 1=1
   `;
+
+  // ... (keep the rest of the filters and query builder logic exactly the same)
 
   if (filters.title) { query += ` AND m.Title LIKE ?`; params.push(`%${filters.title}%`); }
   if (filters.creator) {
@@ -94,7 +113,7 @@ export async function getMaterialDetails(catalogId) {
         SELECT t.${capCol} as Capacity, 
                (SELECT COUNT(*) FROM DIGITAL_ACCESS da 
                 WHERE da.Catalog_id = t.Catalog_id 
-                AND (da.End_date IS NULL OR da.End_date >= CURDATE())) AS Active_uses 
+                AND ${ACTIVE_ACCESS} AS Active_uses 
         FROM ${table} t WHERE t.Catalog_id = ?
       `, [catalogId]);
       if (digitalRows.length > 0) {
@@ -333,7 +352,7 @@ export async function getPatronDigitalAccess(cardNo) {
            da.Access_type AS accessType
     FROM DIGITAL_ACCESS da
     JOIN MATERIAL m ON da.Catalog_id = m.Catalog_id
-    WHERE da.Card_no = ? AND (da.End_date IS NULL OR da.End_date >= CURDATE())
+    WHERE da.Card_no = ? AND ${ACTIVE_ACCESS}
     ORDER BY da.Start_date DESC
   `, [cardNo]);
   return rows;
@@ -388,7 +407,7 @@ export async function getTitleStatus(cardNo, catalogId) {
     SELECT DATE_FORMAT(Start_date, '%Y-%m-%d') AS startDate, 
            DATE_FORMAT(End_date, '%Y-%m-%d') AS endDate 
     FROM DIGITAL_ACCESS 
-    WHERE Card_no = ? AND Catalog_id = ? AND (End_date IS NULL OR End_date >= CURDATE())
+    WHERE Card_no = ? AND Catalog_id = ? AND ${ACTIVE_ACCESS}
   `, [cardNo, catalogId]);
 
   // Return the exact structure expected by MaterialDetail.jsx
@@ -417,10 +436,16 @@ export async function startDigitalAccess(cardNo, catalogId) {
   try {
     await conn.beginTransaction();
 
-    // 1. Determine type (EBook vs Streaming)
+    // 1. Determine type and validate
     const [matRows] = await conn.query(`SELECT Material_type FROM MATERIAL WHERE Catalog_id = ?`, [catalogId]);
-    if (matRows.length === 0) throw new Error('Material not found');
+    if (matRows.length === 0) throw new Error('Material not found.');
+    
     const mType = matRows[0].Material_type;
+
+    // Explicitly reject physical items before querying subtype tables
+    if (mType !== 'EBook' && mType !== 'Streaming') {
+      throw new Error('Digital access is only available for E-books and Streaming titles.');
+    }
 
     const table = mType === 'EBook' ? 'EBOOK' : 'STREAMING_TITLE';
     const capCol = mType === 'EBook' ? 'Num_licenses' : 'Max_streams';
@@ -431,14 +456,14 @@ export async function startDigitalAccess(cardNo, catalogId) {
     const [activeRows] = await conn.query(`
       SELECT COUNT(*) AS currentUses 
       FROM DIGITAL_ACCESS 
-      WHERE Catalog_id = ? AND (End_date IS NULL OR End_date >= CURDATE())
+      WHERE Catalog_id = ? AND ${ACTIVE_ACCESS}
     `, [catalogId]);
     
     if (activeRows[0].currentUses >= capRows[0].maxCap) {
       throw new Error(`All ${mType === 'EBook' ? 'licenses' : 'streams'} are currently in use.`);
     }
 
-    // 3. Grant access (EBooks get 14 days; streams don't strictly need an end date but we set 14 for consistency)
+    // 3. Grant access
     await conn.query(`
       INSERT INTO DIGITAL_ACCESS (Card_no, Catalog_id, Start_date, End_date, Access_type)
       VALUES (?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 14 DAY), ?)
