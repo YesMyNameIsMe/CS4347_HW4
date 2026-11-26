@@ -4,6 +4,7 @@ import Login from './pages/Login.jsx';
 import Register from './pages/Register.jsx';
 import PatronHome from './pages/PatronHome.jsx';
 import StaffHome from './pages/StaffHome.jsx';
+import StaffReports from './pages/StaffReports.jsx';
 import CatalogSearch from './pages/CatalogSearch.jsx';
 import MaterialDetail from './pages/MaterialDetail.jsx';
 
@@ -31,6 +32,9 @@ function Nav() {
   return (
     <nav>
       <strong>Library</strong>
+      <Link to="/catalog">Catalog</Link>
+      {user?.role === 'patron' && <Link to="/patron">My account</Link>}
+      {user?.role === 'staff' && <><Link to="/staff">Dashboard</Link><Link to="/staff/reports">Reports</Link></>}
       {user ? (
         <>
           <span>{user.name} ({user.role})</span>
@@ -58,6 +62,7 @@ export default function App() {
           <Route path="/register" element={<GuestOnly><Register /></GuestOnly>} />
           <Route path="/patron" element={<Protected role="patron"><PatronHome /></Protected>} />
           <Route path="/staff" element={<Protected role="staff"><StaffHome /></Protected>} />
+          <Route path="/staff/reports" element={<Protected role="staff"><StaffReports /></Protected>} />
           <Route path="/catalog" element={<CatalogSearch/>}/>
           <Route path="/catalog/:id" element={<MaterialDetail/>}/>
           <Route path="*" element={<p>Page not found.</p>} />

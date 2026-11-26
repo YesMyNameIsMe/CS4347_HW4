@@ -1,26 +1,103 @@
-import { Router } from 'express';
-import { pool } from '../db.js';
-import { requireRole } from '../auth.js';
+import express from 'express';
+import {
+  getPatronProfile,
+  getPatronActiveLoans,
+  getPatronHolds,
+  getPatronDigitalAccess,
+  getPatronLoanHistory,
+  getTitleStatus, 
+  placeHold, 
+  cancelHold, 
+  startDigitalAccess, 
+  endDigitalAccess
+} from '../queries.js';
 
-const router = Router();
-router.use(requireRole('patron'));
+const router = express.Router();
 
-// The logged-in patron's own record (id comes from the signed cookie, never from the URL).
-router.get('/profile', async (req, res, next) => {
+// Middleware: ensure user is logged in as a patron
+router.use((req, res, next) => {
+  if (!req.session?.user || req.session.user.role !== 'patron') {
+    return res.status(403).json({ error: 'Unauthorized' });
+  }
+  next();
+});
+
+router.get('/profile', async (req, res) => {
+  try { res.json(await getPatronProfile(req.session.user.id)); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.get('/loans', async (req, res) => {
+  try { res.json(await getPatronActiveLoans(req.session.user.id)); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.get('/holds', async (req, res) => {
+  try { res.json(await getPatronHolds(req.session.user.id)); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.get('/digital', async (req, res) => {
+  try { res.json(await getPatronDigitalAccess(req.session.user.id)); } 
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.get('/loans/history', async (req, res) => {
   try {
-    const [[p]] = await pool.query(
-      `SELECT p.Card_no AS cardNo, p.Fname AS fname, p.Lname AS lname, p.Email AS email,
-              p.Street AS street, p.Zip AS zip, z.City AS city, z.State AS state,
-              p.Join_date AS joinDate, p.Membership_type AS membershipType,
-              m.Max_loans AS maxLoans, m.Loan_period_days AS loanPeriodDays, m.Daily_fine_rate AS dailyFineRate
-         FROM PATRON p
-         JOIN ZIP_CODE z ON z.Zip = p.Zip
-         JOIN MEMBERSHIP_TYPE m ON m.Membership_type = p.Membership_type
-        WHERE p.Card_no = ?`, [req.user.id]);
-    if (!p) return res.status(404).json({ error: 'Account not found.' });
-    const [phones] = await pool.query('SELECT Phone FROM PATRON_PHONE WHERE Card_no = ? ORDER BY Phone', [req.user.id]);
-    res.json({ ...p, phones: phones.map((r) => r.Phone) });
-  } catch (e) { next(e); }
+    const page = Number(req.query.page) || 1;
+    res.json(await getPatronLoanHistory(req.session.user.id, page));
+  } catch (e) { 
+    res.status(500).json({ error: e.message }); 
+  }
+});
+
+// Check status of a specific title for the logged-in patron
+router.get('/title-status/:id', async (req, res) => {
+  try { 
+    res.json(await getTitleStatus(req.session.user.id, req.params.id)); 
+  } catch (e) { 
+    res.status(500).json({ error: e.message }); 
+  }
+});
+
+// Place a hold
+router.post('/holds', async (req, res) => {
+  try { 
+    await placeHold(req.session.user.id, req.body.catalogId);
+    res.json({ message: 'Hold placed successfully' });
+  } catch (e) { 
+    res.status(400).json({ error: e.message || 'Failed to place hold' }); 
+  }
+});
+
+// Cancel a hold
+router.delete('/holds/:catalogId/:datePlaced', async (req, res) => {
+  try {
+    await cancelHold(req.session.user.id, req.params.catalogId, req.params.datePlaced);
+    res.json({ message: 'Hold cancelled' });
+  } catch (e) { 
+    res.status(400).json({ error: e.message }); 
+  }
+});
+
+// Borrow an E-Book or Start a Stream
+router.post('/digital/start', async (req, res) => {
+  try {
+    await startDigitalAccess(req.session.user.id, req.body.catalogId);
+    res.json({ message: 'Digital access started successfully' });
+  } catch (e) { 
+    res.status(400).json({ error: e.message }); 
+  }
+});
+
+// Return an E-Book or Stop a Stream early
+router.post('/digital/end', async (req, res) => {
+  try {
+    await endDigitalAccess(req.session.user.id, req.body.catalogId, req.body.startDate);
+    res.json({ message: 'Digital access ended successfully' });
+  } catch (e) { 
+    res.status(400).json({ error: e.message }); 
+  }
 });
 
 export default router;

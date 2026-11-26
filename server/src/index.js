@@ -9,8 +9,16 @@ import publicRoutes from './routes/public.js';
 import authRoutes from './routes/auth.js';
 import patronRoutes from './routes/patron.js';
 import staffRoutes from './routes/staff.js';
+import cookieSession from 'cookie-session';
 
 const app = express();
+
+app.use(cookieSession({
+  name: 'session',
+  keys: ['library-secret-key'], // Signs the cookie so it can't be tampered with
+  maxAge: 24 * 60 * 60 * 1000   // 24 hours
+}));
+
 app.disable('x-powered-by');
 app.use(express.json({ limit: '10kb' }));
 app.use(cookieParser());
@@ -35,5 +43,7 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Something went wrong on the server.' });
 });
 
+
 const port = Number(process.env.PORT || 4000);
 app.listen(port, () => console.log(`API listening on http://localhost:${port}`));
+

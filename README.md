@@ -1,4 +1,4 @@
-# Library web app: registration and login (requirement B1)
+# Library web app (requirements B1, B2-B4, B5, B6)
 
 React (Vite) client + Node/Express API + MySQL. Two roles: **patron** and **staff**.
 
@@ -12,6 +12,36 @@ React (Vite) client + Node/Express API + MySQL. Two roles: **patron** and **staf
 | Two roles | login role selector; `requireRole()` middleware returns 403 when a patron calls a staff endpoint or vice versa |
 
 Other details: a registration is one transaction (ZIP_CODE row, PATRON row, PATRON_PHONE rows); a bad membership type is caught by the foreign key; the session is a signed JWT in an HttpOnly cookie; every login failure returns the same message; all SQL is parameterized.
+
+## B5: reservations and digital access
+| Requirement | How it works |
+|---|---|
+| Patrons place and cancel holds | `POST /api/patron/holds`, `DELETE /api/patron/holds/:catalogId/:datePlaced` (table `RESERVATION`). One active (Pending/Ready) hold per patron per title. A cancelled hold stays as history with status `Cancelled`. Buttons are on each title's page and on the patron dashboard (with queue position). |
+| Borrow an e-book / start a stream only if active accesses < the title's limit | `POST /api/patron/digital/borrow`. Limit = `EBOOK.Num_licenses` or `STREAMING_TITLE.Max_streams`. The check and the insert run in one transaction that first locks the title's `MATERIAL` row (READ COMMITTED), so simultaneous borrowers cannot exceed the limit. Tested with 20 patrons racing for titles with 1, 2, 3, 5 and 10 licenses: exactly that many succeeded each time. |
+| Returning early | `POST /api/patron/digital/end` ends the access today and frees the license / stream slot immediately. |
+
+Definition of *active access* (one place only, `server/src/sql.js`, used by both the catalog and the borrow check):
+`Start_date <= today AND (End_date IS NULL OR End_date > today)`. `End_date` is the day access expires.
+An e-book is borrowed for the patron's membership loan period; a stream lasts 3 days (`STREAM_ACCESS_DAYS` in `patron.js`).
+A streaming title whose `License_expiry` has passed cannot be started.
+
+## B6: dashboards and reports
+**Patron dashboard** (`/patron`): current loans with due dates and "overdue N days", fines owed, holds, e-books/streams, and paginated loan history.
+Fines owed = live fine on loans past due now (days late x the membership's daily rate) + the stored `Fine_amount` of returned loans.
+The schema has no payments table, so every assessed fine counts as owed.
+
+**Staff reports** (`/staff/reports`, staff only):
+1. Overdue loans (returned = none, due date passed), most overdue first, paginated, with the patron's name, e-mail, phone numbers and address.
+2. The 10 most-borrowed titles in a chosen month (by loans checked out in that month; digital borrows are not counted). Ties are broken by title.
+3. For a chosen genre, the number of loans per membership type (types with no loans show 0).
+
+## Changes made to the files you already had
+- `public.js` had lost `/membership-types` and `/zip/:zip` (the registration page needs them): restored.
+- `staff.js` had no role check, so anyone could call check-out and return: added `requireRole('staff')`. Also restored `/summary`.
+- Staff check-out now marks the patron's open hold on that title as `Fulfilled`.
+- Catalog: an e-book / stream now shows "Available" only while licenses or stream slots are free (it was always available).
+- `PatronHome.jsx` used `<Link>` without importing it (the page would crash): rewritten as the dashboard.
+- No new database changes beyond the `Password_hash` columns from B1.
 
 ## Setup (Windows PowerShell / VS Code terminal)
 Needs Node 18+ and MySQL 8 with the schema and data already loaded.
@@ -41,4 +71,4 @@ Needs Node 18+ and MySQL 8 with the schema and data already loaded.
 - The other 19,980 bulk-loaded patrons have `Password_hash = NULL` and cannot log in until given a password.
 
 ## Not included yet
-Catalog search, loans, reservations, staff tools, login rate limiting, password reset.
+Automatic "hold is ready" notification when a copy is returned, payments for fines, login rate limiting, password reset.

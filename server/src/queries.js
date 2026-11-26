@@ -1,0 +1,470 @@
+import { pool } from './db.js';
+
+// ==========================================
+// PUBLIC CATALOG QUERIES
+// ==========================================
+
+export async function searchCatalog(filters, limit, offset) {
+  const params = [];
+  let query = `
+    SELECT m.Catalog_id, m.Title, m.Pub_year, m.Genre, m.Language, m.Material_type,
+           GROUP_CONCAT(DISTINCT cr.Name SEPARATOR ', ') AS Creators,
+           b.ISBN,
+           (EXISTS (
+              SELECT 1 FROM COPY c 
+              WHERE c.Catalog_id = m.Catalog_id AND c.Status = 'Available'
+            ) OR m.Material_type IN ('EBook', 'Streaming')) AS Available_Now
+    FROM MATERIAL m
+    LEFT JOIN MATERIAL_CREATOR mc ON m.Catalog_id = mc.Catalog_id
+    LEFT JOIN CREATOR cr ON mc.Creator_id = cr.Creator_id
+    LEFT JOIN BOOK b ON m.Catalog_id = b.Catalog_id
+    WHERE 1=1
+  `;
+
+  if (filters.title) { query += ` AND m.Title LIKE ?`; params.push(`%${filters.title}%`); }
+  if (filters.creator) {
+    query += ` AND EXISTS (
+      SELECT 1 FROM MATERIAL_CREATOR mc2
+      JOIN CREATOR cr2 ON mc2.Creator_id = cr2.Creator_id
+      WHERE mc2.Catalog_id = m.Catalog_id AND cr2.Name LIKE ?
+    )`;
+    params.push(`%${filters.creator}%`);
+  }
+  if (filters.genre) { query += ` AND m.Genre LIKE ?`; params.push(`%${filters.genre}%`); }
+  if (filters.language) { query += ` AND m.Language LIKE ?`; params.push(`%${filters.language}%`); }
+  if (filters.yearStart) { query += ` AND m.Pub_year >= ?`; params.push(Number(filters.yearStart)); }
+  if (filters.yearEnd) { query += ` AND m.Pub_year <= ?`; params.push(Number(filters.yearEnd)); }
+  if (filters.type) { query += ` AND m.Material_type = ?`; params.push(filters.type); }
+  if (filters.isbn) { query += ` AND b.ISBN = ?`; params.push(filters.isbn); }
+
+  query += ` GROUP BY m.Catalog_id, b.ISBN`;
+
+  if (filters.available === 'true') {
+    query += ` HAVING Available_Now = 1`;
+  }
+
+  const countQuery = `SELECT COUNT(*) AS total FROM (${query}) AS sub`;
+  const [countResult] = await pool.query(countQuery, params);
+  const total = countResult[0].total;
+
+  const sortOptions = {
+    'title_asc': 'm.Title ASC', 'title_desc': 'm.Title DESC',
+    'year_asc': 'm.Pub_year ASC', 'year_desc': 'm.Pub_year DESC'
+  };
+  const orderBy = sortOptions[filters.sort] || sortOptions['title_asc'];
+  query += ` ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
+  
+  const [rows] = await pool.query(query, [...params, limit, offset]);
+  return { data: rows, total };
+}
+
+export async function getMaterialDetails(catalogId) {
+  const conn = await pool.getConnection();
+  try {
+    const [matRows] = await conn.query(`
+      SELECT m.Catalog_id, m.Title, m.Pub_year, m.Genre, m.Language, m.Material_type, p.Name as Publisher_Name
+      FROM MATERIAL m
+      LEFT JOIN PUBLISHER p ON m.Publisher_id = p.Publisher_id
+      WHERE m.Catalog_id = ?
+    `, [catalogId]);
+    
+    if (matRows.length === 0) return null;
+    const material = matRows[0];
+
+    const [creatorRows] = await conn.query(`
+      SELECT c.Name, mc.Role 
+      FROM MATERIAL_CREATOR mc
+      JOIN CREATOR c ON mc.Creator_id = c.Creator_id
+      WHERE mc.Catalog_id = ?
+    `, [catalogId]);
+    material.Creators = creatorRows;
+
+    if (['Book', 'CD', 'DVD'].includes(material.Material_type)) {
+      const [copyRows] = await conn.query(`
+        SELECT c.Copy_no, c.Status, c.Phys_condition, s.Location_desc 
+        FROM COPY c
+        LEFT JOIN SHELF s ON c.Shelf_id = s.Shelf_id
+        WHERE c.Catalog_id = ?
+      `, [catalogId]);
+      material.Copies = copyRows;
+    } else {
+      const table = material.Material_type === 'EBook' ? 'EBOOK' : 'STREAMING_TITLE';
+      const capCol = material.Material_type === 'EBook' ? 'Num_licenses' : 'Max_streams';
+      const [digitalRows] = await conn.query(`
+        SELECT t.${capCol} as Capacity, 
+               (SELECT COUNT(*) FROM DIGITAL_ACCESS da 
+                WHERE da.Catalog_id = t.Catalog_id 
+                AND (da.End_date IS NULL OR da.End_date >= CURDATE())) AS Active_uses 
+        FROM ${table} t WHERE t.Catalog_id = ?
+      `, [catalogId]);
+      if (digitalRows.length > 0) {
+        material.DigitalStats = {
+          Total: digitalRows[0].Capacity,
+          Available: Math.max(0, digitalRows[0].Capacity - digitalRows[0].Active_uses)
+        };
+      }
+    }
+    return material;
+  } finally {
+    conn.release();
+  }
+}
+
+// ==========================================
+// STAFF TRANSACTIONS (CHECKOUT/RETURN)
+// ==========================================
+
+export async function processCheckout(catalogId, copyNo, cardNo, employeeId) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [copyRows] = await conn.query(`SELECT Status FROM COPY WHERE Catalog_id = ? AND Copy_no = ? FOR UPDATE`, [catalogId, copyNo]);
+    if (copyRows.length === 0) throw new Error('Copy not found.');
+    if (copyRows[0].Status !== 'Available') throw new Error(`Copy is currently '${copyRows[0].Status}'.`);
+
+    const [patronRows] = await conn.query(`
+      SELECT p.Membership_type, m.Max_loans, m.Loan_period_days 
+      FROM PATRON p JOIN MEMBERSHIP_TYPE m ON p.Membership_type = m.Membership_type 
+      WHERE p.Card_no = ?
+    `, [cardNo]);
+    if (patronRows.length === 0) throw new Error('Patron not found.');
+    
+    const [loanCount] = await conn.query(`SELECT COUNT(*) as active_loans FROM LOAN WHERE Card_no = ? AND Return_date IS NULL`, [cardNo]);
+    if (loanCount[0].active_loans >= patronRows[0].Max_loans) throw new Error('Patron has reached maximum loans.');
+
+    await conn.query(`
+      INSERT INTO LOAN (Checkout_date, Due_date, Catalog_id, Copy_no, Card_no, Employee_id)
+      VALUES (CURDATE(), DATE_ADD(CURDATE(), INTERVAL ? DAY), ?, ?, ?, ?)
+    `, [patronRows[0].Loan_period_days, catalogId, copyNo, cardNo, employeeId]);
+
+    await conn.query(`UPDATE COPY SET Status = 'Checked Out' WHERE Catalog_id = ? AND Copy_no = ?`, [catalogId, copyNo]);
+
+    await conn.commit();
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function processReturn(catalogId, copyNo) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    const [activeLoans] = await conn.query(`
+      SELECT l.Loan_id, l.Due_date, m.Daily_fine_rate
+      FROM LOAN l JOIN PATRON p ON l.Card_no = p.Card_no JOIN MEMBERSHIP_TYPE m ON p.Membership_type = m.Membership_type
+      WHERE l.Catalog_id = ? AND l.Copy_no = ? AND l.Return_date IS NULL FOR UPDATE
+    `, [catalogId, copyNo]);
+    
+    if (activeLoans.length === 0) throw new Error('No active loan found.');
+    const loan = activeLoans[0];
+
+    await conn.query(`
+      UPDATE LOAN SET Return_date = CURDATE(), Fine_amount = GREATEST(0, DATEDIFF(CURDATE(), Due_date)) * ? WHERE Loan_id = ?
+    `, [loan.Daily_fine_rate, loan.Loan_id]);
+
+    await conn.query(`UPDATE COPY SET Status = 'Available' WHERE Catalog_id = ? AND Copy_no = ?`, [catalogId, copyNo]);
+
+    const [updated] = await conn.query(`SELECT Fine_amount FROM LOAN WHERE Loan_id = ?`, [loan.Loan_id]);
+    await conn.commit();
+    return updated[0].Fine_amount;
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+// ==========================================
+// AUTHENTICATION & REGISTRATION
+// ==========================================
+
+export async function getPatronByEmail(email) {
+  const [rows] = await pool.query(`
+    SELECT Card_no as id, Fname as name, Email, Password_hash, 'patron' AS role 
+    FROM PATRON WHERE Email = ?
+  `, [email]);
+  return rows[0];
+}
+
+export async function getStaffByEmail(email) {
+  const [rows] = await pool.query(`
+    SELECT Employee_id as id, Fname as name, Email, Password_hash, 'staff' AS role 
+    FROM STAFF WHERE Email = ?
+  `, [email]);
+  return rows[0];
+}
+
+export async function createPatron({ fname, lname, email, passwordHash, street, zip, membershipType }) {
+  const [result] = await pool.query(`
+    INSERT INTO PATRON (Fname, Lname, Email, Password_hash, Street, Zip, Membership_type, Join_date)
+    VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE())
+  `, [fname, lname, email, passwordHash, street, zip, membershipType]);
+  return result.insertId;
+}
+
+// ==========================================
+// PATRON DASHBOARD
+// ==========================================
+
+export async function getPatronProfile(cardNo) {
+  const [rows] = await pool.query(`
+    SELECT 
+      p.Fname AS fname, 
+      p.Lname AS lname, 
+      p.Email AS email, 
+      p.Card_no AS cardNo,
+      DATE_FORMAT(p.Join_date, '%Y-%m-%d') AS joinDate,
+      p.Membership_type AS membershipType,
+      mt.Max_loans AS maxLoans,
+      mt.Loan_period_days AS loanPeriodDays,
+      mt.Daily_fine_rate AS dailyFineRate
+    FROM PATRON p
+    JOIN MEMBERSHIP_TYPE mt ON p.Membership_type = mt.Membership_type
+    WHERE p.Card_no = ?
+  `, [cardNo]);
+  
+  return rows[0];
+}
+
+export async function getPatronActiveLoans(cardNo) {
+  // 1. Get active loans and their live accruing fines
+  const [currentRows] = await pool.query(`
+    SELECT l.Loan_id AS loanId, m.Catalog_id AS catalogId, m.Title AS title, m.Material_type AS type, l.Copy_no AS copyNo,
+           DATE_FORMAT(l.Checkout_date, '%Y-%m-%d') AS checkoutDate,
+           DATE_FORMAT(l.Due_date, '%Y-%m-%d') AS dueDate,
+           GREATEST(0, DATEDIFF(CURDATE(), l.Due_date)) AS daysOverdue,
+           (GREATEST(0, DATEDIFF(CURDATE(), l.Due_date)) * mt.Daily_fine_rate) AS fine
+    FROM LOAN l
+    JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
+    JOIN PATRON p ON l.Card_no = p.Card_no
+    JOIN MEMBERSHIP_TYPE mt ON p.Membership_type = mt.Membership_type
+    WHERE l.Card_no = ? AND l.Return_date IS NULL
+    ORDER BY l.Due_date ASC
+  `, [cardNo]);
+
+  // 2. Get the sum of fines from ALREADY returned loans
+  const [returnedRows] = await pool.query(`
+    SELECT SUM(Fine_amount) AS returnedFines
+    FROM LOAN 
+    WHERE Card_no = ? AND Return_date IS NOT NULL
+  `, [cardNo]);
+  
+  const returnedLoans = Number(returnedRows[0].returnedFines) || 0;
+  
+  // Calculate how much is accruing right now
+  const currentLoans = currentRows.reduce((sum, loan) => sum + Number(loan.fine || 0), 0);
+
+  // Return the exact JSON structure React expects
+  return {
+    current: currentRows,
+    fines: {
+      total: currentLoans + returnedLoans,
+      currentLoans: currentLoans,
+      returnedLoans: returnedLoans
+    }
+  };
+}
+
+export async function getPatronHolds(cardNo) {
+  const [rows] = await pool.query(`
+    SELECT m.Catalog_id AS catalogId, m.Title AS title,
+           DATE_FORMAT(r.Date_placed, '%Y-%m-%d') AS datePlaced,
+           r.Status AS status
+    FROM RESERVATION r
+    JOIN MATERIAL m ON r.Catalog_id = m.Catalog_id
+    WHERE r.Card_no = ?
+    ORDER BY r.Date_placed DESC
+  `, [cardNo]);
+  return rows;
+}
+
+export async function getPatronDigitalAccess(cardNo) {
+  const [rows] = await pool.query(`
+    SELECT m.Catalog_id AS catalogId, m.Title AS title, m.Material_type AS materialType,
+           DATE_FORMAT(da.Start_date, '%Y-%m-%d') AS startDate,
+           DATE_FORMAT(da.End_date, '%Y-%m-%d') AS endDate,
+           da.Access_type AS accessType
+    FROM DIGITAL_ACCESS da
+    JOIN MATERIAL m ON da.Catalog_id = m.Catalog_id
+    WHERE da.Card_no = ? AND (da.End_date IS NULL OR da.End_date >= CURDATE())
+    ORDER BY da.Start_date DESC
+  `, [cardNo]);
+  return rows;
+}
+
+export async function getPatronLoanHistory(cardNo, page = 1) {
+  const limit = 10;
+  const offset = (page - 1) * limit;
+
+  // Get total count for pagination
+  const [countRows] = await pool.query(`
+    SELECT COUNT(*) as total FROM LOAN WHERE Card_no = ? AND Return_date IS NOT NULL
+  `, [cardNo]);
+  const total = countRows[0].total || 0;
+
+  // Get paginated history
+  const [rows] = await pool.query(`
+    SELECT l.Loan_id AS loanId, m.Catalog_id AS catalogId, m.Title AS title, l.Copy_no AS copyNo,
+           DATE_FORMAT(l.Checkout_date, '%Y-%m-%d') AS checkoutDate,
+           DATE_FORMAT(l.Return_date, '%Y-%m-%d') AS returnDate,
+           l.Fine_amount AS fineAmount
+    FROM LOAN l
+    JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
+    WHERE l.Card_no = ? AND l.Return_date IS NOT NULL
+    ORDER BY l.Return_date DESC
+    LIMIT ? OFFSET ?
+  `, [cardNo, limit, offset]);
+
+  return {
+    total,             
+    data: rows,
+    page: Number(page),
+    totalPages: Math.ceil(total / limit) || 1
+  };
+}
+
+// ==========================================
+// PATRON ACTIONS (HOLDS & DIGITAL)
+// ==========================================
+
+export async function getTitleStatus(cardNo, catalogId) {
+  // Checks if the patron already has this item checked out, on hold, or actively streaming/downloaded
+  const [loans] = await pool.query(`SELECT 1 FROM LOAN WHERE Card_no = ? AND Catalog_id = ? AND Return_date IS NULL`, [cardNo, catalogId]);
+  const [holds] = await pool.query(`SELECT 1 FROM RESERVATION WHERE Card_no = ? AND Catalog_id = ? AND Status IN ('Pending', 'Ready')`, [cardNo, catalogId]);
+  const [digital] = await pool.query(`SELECT 1 FROM DIGITAL_ACCESS WHERE Card_no = ? AND Catalog_id = ? AND (End_date IS NULL OR End_date >= CURDATE())`, [cardNo, catalogId]);
+  
+  return {
+    hasActiveLoan: loans.length > 0,
+    hasActiveHold: holds.length > 0,
+    hasActiveDigital: digital.length > 0
+  };
+}
+
+export async function placeHold(cardNo, catalogId) {
+  await pool.query(`
+    INSERT INTO RESERVATION (Card_no, Catalog_id, Date_placed, Status) 
+    VALUES (?, ?, CURDATE(), 'Pending')
+  `, [cardNo, catalogId]);
+}
+
+export async function cancelHold(cardNo, catalogId, datePlaced) {
+  await pool.query(`
+    DELETE FROM RESERVATION 
+    WHERE Card_no = ? AND Catalog_id = ? AND Date_placed = ?
+  `, [cardNo, catalogId, datePlaced]);
+}
+
+export async function startDigitalAccess(cardNo, catalogId) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // 1. Determine type (EBook vs Streaming)
+    const [matRows] = await conn.query(`SELECT Material_type FROM MATERIAL WHERE Catalog_id = ?`, [catalogId]);
+    if (matRows.length === 0) throw new Error('Material not found');
+    const mType = matRows[0].Material_type;
+
+    const table = mType === 'EBook' ? 'EBOOK' : 'STREAMING_TITLE';
+    const capCol = mType === 'EBook' ? 'Num_licenses' : 'Max_streams';
+    const accessType = mType === 'EBook' ? 'Borrow' : 'Stream';
+
+    // 2. Safely lock the row and check capacity
+    const [capRows] = await conn.query(`SELECT ${capCol} AS maxCap FROM ${table} WHERE Catalog_id = ? FOR UPDATE`, [catalogId]);
+    const [activeRows] = await conn.query(`
+      SELECT COUNT(*) AS currentUses 
+      FROM DIGITAL_ACCESS 
+      WHERE Catalog_id = ? AND (End_date IS NULL OR End_date >= CURDATE())
+    `, [catalogId]);
+    
+    if (activeRows[0].currentUses >= capRows[0].maxCap) {
+      throw new Error(`All ${mType === 'EBook' ? 'licenses' : 'streams'} are currently in use.`);
+    }
+
+    // 3. Grant access (EBooks get 14 days; streams don't strictly need an end date but we set 14 for consistency)
+    await conn.query(`
+      INSERT INTO DIGITAL_ACCESS (Card_no, Catalog_id, Start_date, End_date, Access_type)
+      VALUES (?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 14 DAY), ?)
+    `, [cardNo, catalogId, accessType]);
+
+    await conn.commit();
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function endDigitalAccess(cardNo, catalogId, startDate) {
+  await pool.query(`
+    UPDATE DIGITAL_ACCESS 
+    SET End_date = CURDATE() 
+    WHERE Card_no = ? AND Catalog_id = ? AND Start_date = ?
+  `, [cardNo, catalogId, startDate]);
+}
+
+// ==========================================
+// STAFF REPORTS
+// ==========================================
+
+export async function getOverdueReport(page = 1) {
+  const limit = 20;
+  const offset = (page - 1) * limit;
+
+  // 1. Get Aggregate Totals
+  const [aggRows] = await pool.query(`
+    SELECT COUNT(*) AS total, 
+           SUM(DATEDIFF(CURDATE(), l.Due_date) * mt.Daily_fine_rate) AS accruedFines
+    FROM LOAN l
+    JOIN PATRON p ON l.Card_no = p.Card_no
+    JOIN MEMBERSHIP_TYPE mt ON p.Membership_type = mt.Membership_type
+    WHERE l.Return_date IS NULL AND l.Due_date < CURDATE()
+  `);
+  
+  const total = aggRows[0].total || 0;
+  const accruedFines = aggRows[0].accruedFines || 0;
+
+  // 2. Get Paginated Data
+  const [dataRows] = await pool.query(`
+    SELECT 
+      l.Loan_id AS loanId,
+      p.Fname AS fname,
+      p.Lname AS lname,
+      p.Card_no AS cardNo,
+      p.Email AS email,
+      (SELECT GROUP_CONCAT(Phone SEPARATOR ', ') FROM PATRON_PHONE WHERE Card_no = p.Card_no) AS phones,
+      p.Street AS street,
+      z.City AS city,
+      z.State AS state,
+      p.Zip AS zip,
+      m.Catalog_id AS catalogId,
+      m.Title AS title,
+      l.Copy_no AS copyNo,
+      DATE_FORMAT(l.Due_date, '%Y-%m-%d') AS dueDate,
+      DATEDIFF(CURDATE(), l.Due_date) AS daysOverdue,
+      (DATEDIFF(CURDATE(), l.Due_date) * mt.Daily_fine_rate) AS accruedFine
+    FROM LOAN l
+    JOIN PATRON p ON l.Card_no = p.Card_no
+    JOIN ZIP_CODE z ON p.Zip = z.Zip
+    JOIN MEMBERSHIP_TYPE mt ON p.Membership_type = mt.Membership_type
+    JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
+    WHERE l.Return_date IS NULL AND l.Due_date < CURDATE()
+    ORDER BY l.Due_date ASC
+    LIMIT ? OFFSET ?
+  `, [limit, offset]);
+
+  // Return exactly what the React component expects
+  return {
+    total,
+    accruedFines,
+    page: Number(page),
+    totalPages: Math.ceil(total / limit) || 1,
+    data: dataRows
+  };
+}
