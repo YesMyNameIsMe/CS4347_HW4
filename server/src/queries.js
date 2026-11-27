@@ -1,5 +1,5 @@
 import { pool } from './db.js';
-import { ACTIVE_ACCESS } from './sql.js';
+const ACTIVE_ACCESS = "(da.End_date IS NULL OR da.End_date >= CURDATE())";
 
 // ==========================================
 // PUBLIC CATALOG QUERIES
@@ -37,8 +37,6 @@ export async function searchCatalog(filters, limit, offset) {
     LEFT JOIN BOOK b ON m.Catalog_id = b.Catalog_id
     WHERE 1=1
   `;
-
-  // ... (keep the rest of the filters and query builder logic exactly the same)
 
   if (filters.title) { query += ` AND m.Title LIKE ?`; params.push(`%${filters.title}%`); }
   if (filters.creator) {
@@ -113,7 +111,7 @@ export async function getMaterialDetails(catalogId) {
         SELECT t.${capCol} as Capacity, 
                (SELECT COUNT(*) FROM DIGITAL_ACCESS da 
                 WHERE da.Catalog_id = t.Catalog_id 
-                AND ${ACTIVE_ACCESS} AS Active_uses 
+                AND ${ACTIVE_ACCESS}) AS Active_uses
         FROM ${table} t WHERE t.Catalog_id = ?
       `, [catalogId]);
       if (digitalRows.length > 0) {
@@ -317,10 +315,8 @@ export async function getPatronActiveLoans(cardNo) {
   
   const returnedLoans = Number(returnedRows[0].returnedFines) || 0;
   
-  // Calculate how much is accruing right now
   const currentLoans = currentRows.reduce((sum, loan) => sum + Number(loan.fine || 0), 0);
 
-  // Return the exact JSON structure React expects
   return {
     current: currentRows,
     fines: {
@@ -333,9 +329,16 @@ export async function getPatronActiveLoans(cardNo) {
 
 export async function getPatronHolds(cardNo) {
   const [rows] = await pool.query(`
-    SELECT m.Catalog_id AS catalogId, m.Title AS title,
+    SELECT m.Catalog_id AS catalogId, m.Title AS title, m.Material_type AS type,
            DATE_FORMAT(r.Date_placed, '%Y-%m-%d') AS datePlaced,
-           r.Status AS status
+           r.Status AS status,
+           (
+             SELECT COUNT(*) + 1 
+             FROM RESERVATION r2 
+             WHERE r2.Catalog_id = r.Catalog_id 
+               AND r2.Status IN ('Pending', 'Ready') 
+               AND r2.Date_placed < r.Date_placed
+           ) AS queuePosition
     FROM RESERVATION r
     JOIN MATERIAL m ON r.Catalog_id = m.Catalog_id
     WHERE r.Card_no = ?
@@ -346,47 +349,47 @@ export async function getPatronHolds(cardNo) {
 
 export async function getPatronDigitalAccess(cardNo) {
   const [rows] = await pool.query(`
-    SELECT m.Catalog_id AS catalogId, m.Title AS title, m.Material_type AS materialType,
+    SELECT m.Catalog_id AS catalogId, m.Title AS title, m.Material_type AS type,
            DATE_FORMAT(da.Start_date, '%Y-%m-%d') AS startDate,
            DATE_FORMAT(da.End_date, '%Y-%m-%d') AS endDate,
-           da.Access_type AS accessType
+           da.Access_type AS accessType,
+           (${ACTIVE_ACCESS}) AS active
     FROM DIGITAL_ACCESS da
     JOIN MATERIAL m ON da.Catalog_id = m.Catalog_id
-    WHERE da.Card_no = ? AND ${ACTIVE_ACCESS}
+    WHERE da.Card_no = ?
     ORDER BY da.Start_date DESC
   `, [cardNo]);
-  return rows;
+  
+  return rows.map(r => ({ ...r, active: !!r.active }));
 }
 
 export async function getPatronLoanHistory(cardNo, page = 1) {
   const limit = 10;
   const offset = (page - 1) * limit;
 
-  // Get total count for pagination
   const [countRows] = await pool.query(`
     SELECT COUNT(*) as total FROM LOAN WHERE Card_no = ? AND Return_date IS NOT NULL
   `, [cardNo]);
   const total = countRows[0].total || 0;
 
-  // Get paginated history
   const [rows] = await pool.query(`
     SELECT l.Loan_id AS loanId, m.Catalog_id AS catalogId, m.Title AS title, l.Copy_no AS copyNo,
            DATE_FORMAT(l.Checkout_date, '%Y-%m-%d') AS checkoutDate,
+           DATE_FORMAT(l.Due_date, '%Y-%m-%d') AS dueDate,
            DATE_FORMAT(l.Return_date, '%Y-%m-%d') AS returnDate,
-           l.Fine_amount AS fineAmount
+           (l.Return_date > l.Due_date) AS late,
+           l.Fine_amount AS fine
     FROM LOAN l
     JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
     WHERE l.Card_no = ? AND l.Return_date IS NOT NULL
-    ORDER BY l.Return_date DESC
+    ORDER BY l.Return_date DESC, l.Loan_id DESC
     LIMIT ? OFFSET ?
   `, [cardNo, limit, offset]);
 
-  return {
-    total,             
-    data: rows,
-    page: Number(page),
-    totalPages: Math.ceil(total / limit) || 1
-  };
+  // Convert the MySQL 1/0 tinyint to a strict boolean for React
+  const data = rows.map(r => ({ ...r, late: !!r.late }));
+
+  return { total, data, page: Number(page), totalPages: Math.ceil(total / limit) || 1 };
 }
 
 // ==========================================
@@ -404,10 +407,10 @@ export async function getTitleStatus(cardNo, catalogId) {
 
   // Get active digital access details
   const [digital] = await pool.query(`
-    SELECT DATE_FORMAT(Start_date, '%Y-%m-%d') AS startDate, 
-           DATE_FORMAT(End_date, '%Y-%m-%d') AS endDate 
-    FROM DIGITAL_ACCESS 
-    WHERE Card_no = ? AND Catalog_id = ? AND ${ACTIVE_ACCESS}
+    SELECT DATE_FORMAT(da.Start_date, '%Y-%m-%d') AS startDate, 
+           DATE_FORMAT(da.End_date, '%Y-%m-%d') AS endDate 
+    FROM DIGITAL_ACCESS da
+    WHERE da.Card_no = ? AND da.Catalog_id = ? AND ${ACTIVE_ACCESS}
   `, [cardNo, catalogId]);
 
   // Return the exact structure expected by MaterialDetail.jsx
@@ -418,17 +421,57 @@ export async function getTitleStatus(cardNo, catalogId) {
 }
 
 export async function placeHold(cardNo, catalogId) {
-  await pool.query(`
-    INSERT INTO RESERVATION (Card_no, Catalog_id, Date_placed, Status) 
-    VALUES (?, ?, CURDATE(), 'Pending')
-  `, [cardNo, catalogId]);
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // 1. Validate the material exists cleanly to prevent raw Foreign Key database errors
+    const [matRows] = await conn.query(`SELECT 1 FROM MATERIAL WHERE Catalog_id = ?`, [catalogId]);
+    if (matRows.length === 0) {
+      throw new Error('Material not found.');
+    }
+
+    // 2. Enforce the one-active-hold rule with a lock to prevent concurrent duplicates
+    const [existingHolds] = await conn.query(`
+      SELECT Status FROM RESERVATION 
+      WHERE Card_no = ? AND Catalog_id = ? AND Status IN ('Pending', 'Ready') 
+      FOR UPDATE
+    `, [cardNo, catalogId]);
+    
+    if (existingHolds.length > 0) {
+      throw new Error('You already have an active hold on this title.');
+    }
+
+    // 3. Place the hold
+    await conn.query(`
+      INSERT INTO RESERVATION (Card_no, Catalog_id, Date_placed, Status) 
+      VALUES (?, ?, CURDATE(), 'Pending')
+    `, [cardNo, catalogId]);
+
+    await conn.commit();
+  } catch (error) {
+    await conn.rollback();
+    // Mask any remaining raw MySQL errors so table names don't reach the frontend
+    if (error.code && error.code.startsWith('ER_')) {
+      throw new Error('Failed to place hold due to a system rule.');
+    }
+    throw error;
+  } finally {
+    conn.release();
+  }
 }
 
 export async function cancelHold(cardNo, catalogId, datePlaced) {
-  await pool.query(`
-    DELETE FROM RESERVATION 
-    WHERE Card_no = ? AND Catalog_id = ? AND Date_placed = ?
+  // Update status to 'Cancelled' instead of deleting to preserve hold history
+  const [res] = await pool.query(`
+    UPDATE RESERVATION 
+    SET Status = 'Cancelled' 
+    WHERE Card_no = ? AND Catalog_id = ? AND Date_placed = ? AND Status IN ('Pending', 'Ready')
   `, [cardNo, catalogId, datePlaced]);
+  
+  if (res.affectedRows === 0) {
+    throw new Error('Active hold not found or already processed.');
+  }
 }
 
 export async function startDigitalAccess(cardNo, catalogId) {
@@ -436,38 +479,66 @@ export async function startDigitalAccess(cardNo, catalogId) {
   try {
     await conn.beginTransaction();
 
-    // 1. Determine type and validate
-    const [matRows] = await conn.query(`SELECT Material_type FROM MATERIAL WHERE Catalog_id = ?`, [catalogId]);
+    // 1. Lock the parent MATERIAL row FIRST to serialize all access to this title.
+    // This blocks concurrent transactions before they can establish a stale read-view snapshot.
+    const [matRows] = await conn.query(`
+      SELECT Material_type 
+      FROM MATERIAL 
+      WHERE Catalog_id = ? 
+      FOR UPDATE
+    `, [catalogId]);
+    
     if (matRows.length === 0) throw new Error('Material not found.');
     
     const mType = matRows[0].Material_type;
-
-    // Explicitly reject physical items before querying subtype tables
     if (mType !== 'EBook' && mType !== 'Streaming') {
       throw new Error('Digital access is only available for E-books and Streaming titles.');
     }
 
+    // 2. Enforce the one-active-access per patron rule
+    const [existing] = await conn.query(`
+      SELECT 1 FROM DIGITAL_ACCESS da 
+      WHERE da.Card_no = ? AND da.Catalog_id = ? AND ${ACTIVE_ACCESS}
+    `, [cardNo, catalogId]);
+    
+    if (existing.length > 0) {
+      throw new Error('You already have active access to this title.');
+    }
+
+    // 3. Lock the specific capacity row and check live usage
     const table = mType === 'EBook' ? 'EBOOK' : 'STREAMING_TITLE';
     const capCol = mType === 'EBook' ? 'Num_licenses' : 'Max_streams';
     const accessType = mType === 'EBook' ? 'Borrow' : 'Stream';
 
-    // 2. Safely lock the row and check capacity
-    const [capRows] = await conn.query(`SELECT ${capCol} AS maxCap FROM ${table} WHERE Catalog_id = ? FOR UPDATE`, [catalogId]);
+    const [capRows] = await conn.query(`
+      SELECT ${capCol} AS maxCap 
+      FROM ${table} 
+      WHERE Catalog_id = ? 
+      FOR UPDATE
+    `, [catalogId]);
+    
     const [activeRows] = await conn.query(`
       SELECT COUNT(*) AS currentUses 
-      FROM DIGITAL_ACCESS 
-      WHERE Catalog_id = ? AND ${ACTIVE_ACCESS}
+      FROM DIGITAL_ACCESS da 
+      WHERE da.Catalog_id = ? AND ${ACTIVE_ACCESS}
     `, [catalogId]);
     
     if (activeRows[0].currentUses >= capRows[0].maxCap) {
       throw new Error(`All ${mType === 'EBook' ? 'licenses' : 'streams'} are currently in use.`);
     }
 
-    // 3. Grant access
-    await conn.query(`
-      INSERT INTO DIGITAL_ACCESS (Card_no, Catalog_id, Start_date, End_date, Access_type)
-      VALUES (?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 14 DAY), ?)
-    `, [cardNo, catalogId, accessType]);
+    // 4. Grant access (EBooks expire in 14 days; Streams stay active until stopped)
+    if (mType === 'EBook') {
+      await conn.query(`
+        INSERT INTO DIGITAL_ACCESS (Card_no, Catalog_id, Start_date, End_date, Access_type)
+        VALUES (?, ?, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 14 DAY), ?)
+      `, [cardNo, catalogId, accessType]);
+    } else {
+      await conn.query(`
+        INSERT INTO DIGITAL_ACCESS (Card_no, Catalog_id, Start_date, End_date, Access_type)
+        VALUES (?, ?, CURDATE(), NULL, ?)
+      `, [cardNo, catalogId, accessType]);
+    }
 
     await conn.commit();
   } catch (error) {
@@ -479,11 +550,13 @@ export async function startDigitalAccess(cardNo, catalogId) {
 }
 
 export async function endDigitalAccess(cardNo, catalogId, startDate) {
-  await pool.query(`
+  const [res] = await pool.query(`
     UPDATE DIGITAL_ACCESS 
-    SET End_date = CURDATE() - INTERVAL 1 DAY 
+    SET End_date = CURDATE() - INTERVAL 1 DAY,
+        Start_date = LEAST(Start_date, CURDATE() - INTERVAL 1 DAY)
     WHERE Card_no = ? AND Catalog_id = ? AND Start_date = ?
   `, [cardNo, catalogId, startDate]);
+  if (res.affectedRows === 0) throw new Error('Active digital access not found.');
 }
 
 // ==========================================
@@ -532,7 +605,7 @@ export async function getOverdueReport(page = 1) {
     JOIN MEMBERSHIP_TYPE mt ON p.Membership_type = mt.Membership_type
     JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
     WHERE l.Return_date IS NULL AND l.Due_date < CURDATE()
-    ORDER BY l.Due_date ASC
+    ORDER BY l.Due_date ASC, l.Loan_id ASC
     LIMIT ? OFFSET ?
   `, [limit, offset]);
 
@@ -595,4 +668,26 @@ export async function getGenreLoans(genre) {
   const total = rows.reduce((sum, r) => sum + Number(r.loans), 0);
   
   return { total, data: rows };
+}
+
+// ==========================================
+// DATA SEEDING (scripts/seed-accounts.js)
+// ==========================================
+
+export async function getUnseededPatrons() {
+  const [rows] = await pool.query(`SELECT Card_no AS id, Email FROM PATRON WHERE Password_hash IS NULL`);
+  return rows;
+}
+
+export async function getUnseededStaff() {
+  const [rows] = await pool.query(`SELECT Employee_id AS id, Email FROM STAFF WHERE Password_hash IS NULL`);
+  return rows;
+}
+
+export async function seedPatronPassword(id, hash) {
+  await pool.query(`UPDATE PATRON SET Password_hash = ? WHERE Card_no = ?`, [hash, id]);
+}
+
+export async function seedStaffPassword(id, hash) {
+  await pool.query(`UPDATE STAFF SET Password_hash = ? WHERE Employee_id = ?`, [hash, id]);
 }

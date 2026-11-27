@@ -20,14 +20,13 @@ router.use((req, res, next) => {
 
 router.post('/checkout', async (req, res) => {
   try {
+    const employeeId = req.session.user.id; // <-- Update this line to read from the session
     const { catalogId, copyNo, cardNo } = req.body;
-    const employeeId = req.user?.id || req.user?.Employee_id || 1;
     
     await processCheckout(catalogId, copyNo, cardNo, employeeId);
-    res.json({ message: 'Checkout successful!' });
+    res.json({ message: 'Checkout successful' });
   } catch (error) {
-    console.error(error);
-    res.status(400).json({ error: error.message || 'Checkout failed.' });
+    res.status(400).json({ error: error.message });
   }
 });
 

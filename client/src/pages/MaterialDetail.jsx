@@ -46,7 +46,7 @@ export default function MaterialDetail() {
     } catch (e) {
       setMsg({ type: 'bad', text: e.message });
     }
-    try { setMaterial(await getMaterialDetail(id)); } catch { /* keep the old view */ }
+    try { setMaterial(await getMaterialDetail(id)); } catch {}
     await loadStatus();
     setBusy(false);
   };
