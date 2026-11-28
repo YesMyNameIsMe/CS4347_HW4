@@ -15,7 +15,7 @@ Needs MySQL 8.0.18+, Node 18+, Python 3. Run these from the project folder.
    mysql -u root -p --max_allowed_packet=256M librarydb < db/data.sql
    ```
 
-   **Windows:** the `<` redirection works in `cmd.exe` but not in PowerShell. In PowerShell (or MySQL Workbench's start `mysql -u root -p --max_allowed_packet=256M`, then type
+   **Windows:** the `<` redirection works in `cmd.exe` but not in PowerShell. In PowerShell (or MySQL Workbench's start `mysql -u root -p --max_allowed_packet=256M` (if 'mysql' isn't recognized, type the full path, i.e. & "C:\Program Files\MySQL\MySQL Server 26.7\bin\mysql.exe"), then type
    `source db/schema.sql` and `source db/data.sql` (use forward slashes in full paths).
 3. **Indexes:** `mysql -u root -p librarydb < db/indexes.sql` (or `source db/indexes.sql`).
    **This step is required to run the app:** catalog title search uses a FULLTEXT index (`MATCH ... AGAINST`) and
