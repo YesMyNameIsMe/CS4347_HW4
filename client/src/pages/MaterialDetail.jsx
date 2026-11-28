@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { getMaterialDetail } from '../api';
+import { api, getMaterialDetail } from '../api';
+import { useAuth } from '../AuthContext.jsx';
 
 export default function MaterialDetail() {
   const { id } = useParams();
@@ -22,6 +23,35 @@ export default function MaterialDetail() {
     fetchDetail();
   }, [id]);
 
+
+  // ---- B5: borrow / stream / hold (patrons only) ----
+  const { user } = useAuth();
+  const isPatron = user?.role === 'patron';
+  const [status, setStatus] = useState({ hold: null, access: null });
+  const [msg, setMsg] = useState(null);   // { type: 'ok' | 'bad', text }
+  const [busy, setBusy] = useState(false);
+
+  const loadStatus = useCallback(async () => {
+    if (!isPatron) return;
+    try { setStatus(await api(`/patron/title-status/${id}`)); } catch { /* shown as "no hold / no access" */ }
+  }, [id, isPatron]);
+  useEffect(() => { loadStatus(); }, [loadStatus]);
+
+  const act = async (fn, okText) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await fn();
+      setMsg({ type: 'ok', text: res?.message || okText });
+    } catch (e) {
+      setMsg({ type: 'bad', text: e.message });
+    }
+    try { setMaterial(await getMaterialDetail(id)); } catch {}
+    await loadStatus();
+    setBusy(false);
+  };
+  const catalogId = Number(id);
+
   if (loading) return <div className="container" style={{ padding: '20px' }}>Loading details...</div>;
   if (error) return <div className="container" style={{ padding: '20px' }}>Error: {error}</div>;
   if (!material) return <div className="container" style={{ padding: '20px' }}>Material not found.</div>;
@@ -37,6 +67,58 @@ export default function MaterialDetail() {
         <p><strong>Genre:</strong> {material.Genre} | <strong>Language:</strong> {material.Language}</p>
         {material.Publisher_Name && <p><strong>Publisher:</strong> {material.Publisher_Name}</p>}
       </div>
+
+      {!user && (
+        <p><Link to="/login">Log in</Link> as a patron to borrow this title or place a hold.</p>
+      )}
+      {isPatron && (() => {
+        const digital = material.Material_type === 'EBook' || material.Material_type === 'Streaming';
+        const stream = material.Material_type === 'Streaming';
+        const none = material.DigitalStats && material.DigitalStats.Available === 0;
+        return (
+          <div className="panel">
+            <h3>Borrow or hold</h3>
+            {msg && <p className={`msg ${msg.type}`} role="status">{msg.text}</p>}
+
+            {digital && (status.access ? (
+              <p>
+                You have {stream ? 'a stream' : 'this e-book'} until <strong>{status.access.endDate || 'further notice'}</strong>.{' '}
+                <button disabled={busy} onClick={() => act(
+                  () => api('/patron/digital/end', { method: 'POST', body: { catalogId, startDate: status.access.startDate } }),
+                  stream ? 'Stream ended.' : 'E-book returned.')}>
+                  {stream ? 'Stop stream' : 'Return e-book'}
+                </button>
+              </p>
+            ) : (
+              <p>
+                <button disabled={busy || none} onClick={() => act(
+                  () => api('/patron/digital/borrow', { method: 'POST', body: { catalogId } }), 'Done.')}>
+                  {stream ? 'Start stream' : 'Borrow e-book'}
+                </button>
+                {none && <span className="muted"> All {stream ? 'concurrent streams' : 'licenses'} are in use right now. Place a hold to get in line.</span>}
+              </p>
+            ))}
+
+            {status.hold ? (
+              <p>
+                You have a <strong>{status.hold.status.toLowerCase()}</strong> hold on this title (placed {status.hold.datePlaced}).{' '}
+                <button disabled={busy} onClick={() => act(
+                  () => api(`/patron/holds/${catalogId}/${status.hold.datePlaced}`, { method: 'DELETE' }), 'Hold cancelled.')}>
+                  Cancel hold
+                </button>
+              </p>
+            ) : (
+              <p>
+                <button disabled={busy} onClick={() => act(
+                  () => api('/patron/holds', { method: 'POST', body: { catalogId } }), 'Hold placed.')}>
+                  Place hold
+                </button>
+                <span className="muted"> Join the queue for this title.</span>
+              </p>
+            )}
+          </div>
+        );
+      })()}
 
       <h3>Creators</h3>
       <ul>

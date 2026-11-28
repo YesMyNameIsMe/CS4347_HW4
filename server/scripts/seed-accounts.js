@@ -1,37 +1,44 @@
-// Creates login accounts after data.sql has been loaded:
-//   * every STAFF row without a password gets one (each hash has its own random salt)
-//   * one known admin staff account is added
-//   * the first 20 bulk-loaded patrons get a password so you can log in as a patron
-// Safe to re-run: it only fills in rows whose Password_hash is NULL.
+// Creates login accounts after the data has been loaded (all SQL lives in src/queries.js):
+//   * a known admin staff account, plus a password for every other STAFF row that has none
+//   * a password for the first 20 bulk-loaded patrons so you can log in as a patron
+// Each hash gets its own random salt. Safe to re-run: it only fills in rows whose Password_hash is NULL.
+// The other ~20,000 generated patrons stay without a login (they exist only as data for the queries).
 import bcrypt from 'bcryptjs';
-import { pool } from '../src/db.js';
+import {
+  upsertAdminStaff,
+  getUnseededStaff,
+  getUnseededPatrons,
+  seedStaffPassword,
+  seedPatronPassword,
+  getPatronEmail,
+  closePool
+} from '../src/queries.js';
 
 const COST = Number(process.env.BCRYPT_COST || 10);
 const STAFF_PASSWORD = 'staffpass1';
 const PATRON_PASSWORD = 'patronpass1';
 const ADMIN_EMAIL = 'admin@library.example.org';
+const SEEDED_PATRONS = 20;
 
-async function fill(table, idCol, password, whereExtra = '') {
-  const [rows] = await pool.query(`SELECT ${idCol} AS id FROM ${table} WHERE Password_hash IS NULL ${whereExtra}`);
-  for (const r of rows) {
-    const hash = await bcrypt.hash(password, COST);
-    await pool.query(`UPDATE ${table} SET Password_hash = ? WHERE ${idCol} = ?`, [hash, r.id]);
+async function seedAccounts() {
+  try {
+    await upsertAdminStaff(ADMIN_EMAIL, await bcrypt.hash(STAFF_PASSWORD, COST));
+
+    const staff = await getUnseededStaff();
+    for (const employee of staff) await seedStaffPassword(employee.id, await bcrypt.hash(STAFF_PASSWORD, COST));
+    console.log(`Seeded ${staff.length} staff accounts.`);
+
+    const patrons = await getUnseededPatrons(SEEDED_PATRONS);
+    for (const patron of patrons) await seedPatronPassword(patron.id, await bcrypt.hash(PATRON_PASSWORD, COST));
+    console.log(`Seeded ${patrons.length} patron accounts.`);
+
+    console.log(`\nStaff login:  ${ADMIN_EMAIL}  /  ${STAFF_PASSWORD}   (any STAFF e-mail works with this password)`);
+    console.log(`Patron login: ${await getPatronEmail(1)}  /  ${PATRON_PASSWORD}   (patrons 1-${SEEDED_PATRONS})`);
+    await closePool();
+  } catch (error) {
+    console.error('Seeding error:', error);
+    process.exit(1);
   }
-  return rows.length;
 }
 
-const adminHash = await bcrypt.hash(STAFF_PASSWORD, COST);
-await pool.query(
-  `INSERT INTO STAFF (Fname, Lname, Email, Phone, Job_title, Hire_date, Password_hash)
-   VALUES ('Library', 'Admin', ?, '214-555-0100', 'Library Administrator', '2020-01-01', ?)
-   ON DUPLICATE KEY UPDATE Password_hash = IFNULL(Password_hash, ?)`,
-  [ADMIN_EMAIL, adminHash, adminHash]);
-
-const staffN = await fill('STAFF', 'Employee_id', STAFF_PASSWORD);
-const patronN = await fill('PATRON', 'Card_no', PATRON_PASSWORD, 'AND Card_no <= 20');
-console.log(`Set passwords for ${staffN} staff and ${patronN} patrons.`);
-
-const [[p]] = await pool.query('SELECT Email FROM PATRON WHERE Card_no = 1');
-console.log(`\nStaff login:  ${ADMIN_EMAIL}  /  ${STAFF_PASSWORD}   (any STAFF e-mail works with this password)`);
-console.log(`Patron login: ${p.Email}  /  ${PATRON_PASSWORD}   (patrons 1-20)`);
-await pool.end();
+seedAccounts();

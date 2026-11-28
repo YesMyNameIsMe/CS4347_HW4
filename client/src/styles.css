@@ -14,3 +14,21 @@ fieldset { display: flex; flex-direction: column; gap: .6rem; border: 1px solid 
 table { border-collapse: collapse; width: 100%; }
 th, td { border: 1px solid #ccd; padding: .45rem; text-align: left; vertical-align: top; }
 th { background: #f6f7f9; width: 11rem; }
+
+/* ---- added for dashboard / reports ---- */
+main { max-width: 1000px; }
+table.grid th { width: auto; }
+table.grid td.num, table.grid th.num { text-align: right; }
+.panel { border: 1px solid #ccd; border-radius: 4px; padding: .8rem 1rem; margin: 1rem 0; background: #fafbfc; }
+.panel > :first-child { margin-top: 0; }
+.msg { padding: .5rem .8rem; border: 1px solid; border-radius: 4px; margin: .8rem 0; }
+.msg.ok { background: #e8f6ec; border-color: #2e7d32; }
+.msg.bad { background: #fdeaea; border-color: #b00020; }
+.late { color: #b00020; font-weight: 600; }
+.muted { color: #666; font-size: .9rem; }
+.pager { display: flex; gap: .8rem; align-items: center; margin: .6rem 0; }
+section.block { margin: 1.8rem 0; }
+section.block h2 { margin-bottom: .4rem; }
+.inline-form { flex-direction: row; align-items: flex-end; flex-wrap: wrap; }
+.inline-form label { flex: 0 0 auto; }
+details { margin-top: .5rem; }
