@@ -1,22 +1,9 @@
-// =====================================================================================
-// queries.js -- the single data-access module: every SQL statement the application runs is in this file.
-// `npm run check:sql` fails if SQL appears anywhere else in server/src or server/scripts.
-// Every user-supplied value is a ? placeholder; only constant fragments written here are concatenated.
-// =====================================================================================
+// single access data module
 import { pool } from './db.js';
 import { DomainError } from './errors.js';
 
-// ---- Transactions, deadlocks and lock timeouts (D5b) ---------------------------------------------------------
-// Every checkout / return / borrow runs through tx(): its own pooled connection, START TRANSACTION, COMMIT, and
-// ROLLBACK on any error.
-//  * Deadlock (error 1213): InnoDB picks a victim and rolls its whole transaction back. The work has not been
-//    committed and has no side effects outside MySQL, so tx() simply runs it again from the first statement (up to
-//    MAX_TX_ATTEMPTS, with a short random pause so the competing transactions do not collide again).
-//  * Lock-wait timeout (error 1205): the transaction waited LOCK_WAIT_SECONDS for a row lock. Waiting longer would
-//    only freeze the page, so it is NOT retried: the user gets a clear "busy, try again" message (HTTP 503).
-// Business refusals (DomainError, e.g. "copy not available") are never retried.
 const MAX_TX_ATTEMPTS = 3;
-const LOCK_WAIT_SECONDS = 10;   // MySQL's default is 50 s, far too long for someone watching a spinner
+const LOCK_WAIT_SECONDS = 10;   
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function tx(fn) {
@@ -44,20 +31,13 @@ async function tx(fn) {
   }
 }
 
-// "Active digital access". End_date is the day access EXPIRES: usable on days before End_date, NULL = no
-// expiry. Ending early sets End_date = today, which frees the license immediately and never violates
-// CHECK (End_date >= Start_date). The alias `da` must be DIGITAL_ACCESS in the statement using this.
 const ACTIVE_ACCESS =
   "(da.Start_date <= CURDATE() AND (da.End_date IS NULL OR da.End_date > CURDATE()))";
 
 const EBOOK_ACCESS_DAYS = 14;   // an e-book is borrowed for this many days
 const STREAM_ACCESS_DAYS = 3;   // a stream occupies one concurrent-stream slot for this many days
 
-// ---- Catalog title search (Part C3) -------------------------------------------------------------
-// `title LIKE '%word%'` cannot use a B+-tree (the leading wildcard gives no key prefix to descend by), so title
-// keywords go through the FULLTEXT index idx_material_title (db/indexes.sql) with MATCH ... AGAINST.
-// InnoDB FULLTEXT ignores words shorter than innodb_ft_min_token_size (3) and its built-in stop words, so those
-// words are kept as ordinary LIKE filters (cheap: FULLTEXT has already narrowed the rows).
+// ---- Catalog title search 
 const FT_STOPWORDS = new Set(['a', 'about', 'an', 'are', 'as', 'at', 'be', 'by', 'com', 'de', 'en', 'for', 'from',
   'how', 'i', 'in', 'is', 'it', 'la', 'of', 'on', 'or', 'that', 'the', 'this', 'to', 'was', 'what', 'when', 'where',
   'who', 'will', 'with', 'und', 'www']);
@@ -218,9 +198,6 @@ export async function getMaterialDetails(catalogId) {
 
 export async function processCheckout(catalogId, copyNo, cardNo, employeeId) {
   await tx(async (conn) => {
-    // Lock order is always PATRON -> COPY. `FOR UPDATE OF p` locks only the patron row: a plain
-    // `... JOIN MEMBERSHIP_TYPE ... FOR UPDATE` would also X-lock the (5) MEMBERSHIP_TYPE rows and make
-    // every checkout by every patron of the same type wait for each other.
     const [patronRows] = await conn.query(`
       SELECT p.Membership_type, m.Max_loans, m.Loan_period_days
       FROM PATRON p JOIN MEMBERSHIP_TYPE m ON p.Membership_type = m.Membership_type
@@ -627,8 +604,6 @@ export async function startDigitalAccess(cardNo, catalogId) {
   });
 }
 
-// Return an e-book / stop a stream early. Only an access that is active right now can be ended; its
-// Start_date and history are left untouched, End_date becomes today (which frees the license at once).
 export async function endDigitalAccess(cardNo, catalogId, startDate) {
   const [res] = await pool.query(`
     UPDATE DIGITAL_ACCESS da
@@ -708,9 +683,6 @@ export async function getLoanMonths() {
   return rows[0];
 }
 
-// C5 rewrite. The baseline was `WHERE DATE_FORMAT(l.Checkout_date, '%Y-%m') = ?`: a function wrapped around the
-// column is not sargable, so no index on Checkout_date could be used. The function is now applied to the constant
-// instead, giving a half-open range that idx_loan_checkout (Checkout_date, Catalog_id) can serve.
 export async function getTopTitles(month) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month || ''))) throw new DomainError(400, 'Choose a month (YYYY-MM).');
   const [rows] = await pool.query(`
