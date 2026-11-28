@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { checkoutItem, returnItem } from '../api';
 
 export default function StaffHome() {
@@ -38,6 +39,7 @@ export default function StaffHome() {
   return (
     <div className="container" style={{ padding: '20px' }}>
       <h2>Staff Dashboard</h2>
+      <p><Link to="/staff/reports">Reports: overdue loans, most-borrowed titles, loans by genre →</Link></p>
       
       {message.text && (
         <div style={{ 

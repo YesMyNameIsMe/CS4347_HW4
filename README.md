@@ -1,4 +1,4 @@
-# Library web app: registration and login (requirement B1)
+# Pinecrest Public Library web app (CS 4347 project)
 
 React (Vite) client, Node/Express API, MySQL 8 (InnoDB). Two roles: **patron** and **staff**.
 All SQL is in **one file: `server/src/queries.js`** (raw parameterized SQL through `mysql2`, no ORM).
@@ -33,14 +33,8 @@ Needs MySQL 8.0.18+, Node 18+, Python 3. Run these from the project folder.
    empty, a random one is generated at startup and everyone is logged out whenever the server restarts.
    ```
    npm install
-   npm run seed                # creates staff logins (+ patrons 1-20), prints credentials
-   npm start                   # http://localhost:4000
-   ```
-3. **Client** (second terminal).
-   ```
-   cd client
-   npm install
-   npm run dev                 # http://localhost:5173  (proxies /api to :4000)
+   npm run seed                  creates the logins below (about 20 seconds)
+   npm start                     http://localhost:4000
    ```
 5. **Client** (second terminal): `cd client`, `npm install`, `npm run dev`
    Or run `npm run build` in `client/`

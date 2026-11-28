@@ -8,6 +8,6 @@ export const pool = mysql.createPool({
   password: process.env.DB_PASSWORD || '',
   database: process.env.DB_NAME || 'librarydb',
   waitForConnections: true,
-  connectionLimit: 10,
+  connectionLimit: Number(process.env.DB_POOL_SIZE || 10),   // the D4 concurrency test raises this to 30
   dateStrings: true, // return DATE columns as 'YYYY-MM-DD' strings
 });
