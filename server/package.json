@@ -6,7 +6,10 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "seed": "node scripts/seed-accounts.js"
+    "seed": "node scripts/seed-accounts.js",
+    "check:sql": "node scripts/check-sql-location.js",
+    "test:concurrency": "node tests/concurrency-test.js",
+    "test:locks": "node tests/d5-locks.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

@@ -6,19 +6,41 @@
 import { pool } from './db.js';
 import { DomainError } from './errors.js';
 
-// Run fn(conn) in one transaction on its own pooled connection: COMMIT on success, ROLLBACK on any error.
+// ---- Transactions, deadlocks and lock timeouts (D5b) ---------------------------------------------------------
+// Every checkout / return / borrow runs through tx(): its own pooled connection, START TRANSACTION, COMMIT, and
+// ROLLBACK on any error.
+//  * Deadlock (error 1213): InnoDB picks a victim and rolls its whole transaction back. The work has not been
+//    committed and has no side effects outside MySQL, so tx() simply runs it again from the first statement (up to
+//    MAX_TX_ATTEMPTS, with a short random pause so the competing transactions do not collide again).
+//  * Lock-wait timeout (error 1205): the transaction waited LOCK_WAIT_SECONDS for a row lock. Waiting longer would
+//    only freeze the page, so it is NOT retried: the user gets a clear "busy, try again" message (HTTP 503).
+// Business refusals (DomainError, e.g. "copy not available") are never retried.
+const MAX_TX_ATTEMPTS = 3;
+const LOCK_WAIT_SECONDS = 10;   // MySQL's default is 50 s, far too long for someone watching a spinner
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function tx(fn) {
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const out = await fn(conn);
-    await conn.commit();
-    return out;
-  } catch (e) {
-    await conn.rollback().catch(() => {});
-    throw e;
-  } finally {
-    conn.release();
+  for (let attempt = 1; ; attempt++) {
+    const conn = await pool.getConnection();
+    try {
+      await conn.query(`SET SESSION innodb_lock_wait_timeout = ${LOCK_WAIT_SECONDS}`);
+      await conn.beginTransaction();
+      const out = await fn(conn);
+      await conn.commit();
+      return out;
+    } catch (e) {
+      await conn.rollback().catch(() => {});
+      if (e.errno === 1213 && attempt < MAX_TX_ATTEMPTS) {          // deadlock victim: try the whole transaction again
+        await pause(20 * attempt + Math.random() * 60);
+        continue;                                                   // `finally` still releases this connection
+      }
+      if (e.errno === 1213 || e.errno === 1205) {                   // out of retries, or waited too long for a lock
+        throw new DomainError(503, 'The library system is busy right now. Please try again in a moment.');
+      }
+      throw e;
+    } finally {
+      conn.release();
+    }
   }
 }
 
@@ -30,6 +52,25 @@ const ACTIVE_ACCESS =
 
 const EBOOK_ACCESS_DAYS = 14;   // an e-book is borrowed for this many days
 const STREAM_ACCESS_DAYS = 3;   // a stream occupies one concurrent-stream slot for this many days
+
+// ---- Catalog title search (Part C3) -------------------------------------------------------------
+// `title LIKE '%word%'` cannot use a B+-tree (the leading wildcard gives no key prefix to descend by), so title
+// keywords go through the FULLTEXT index idx_material_title (db/indexes.sql) with MATCH ... AGAINST.
+// InnoDB FULLTEXT ignores words shorter than innodb_ft_min_token_size (3) and its built-in stop words, so those
+// words are kept as ordinary LIKE filters (cheap: FULLTEXT has already narrowed the rows).
+const FT_STOPWORDS = new Set(['a', 'about', 'an', 'are', 'as', 'at', 'be', 'by', 'com', 'de', 'en', 'for', 'from',
+  'how', 'i', 'in', 'is', 'it', 'la', 'of', 'on', 'or', 'that', 'the', 'this', 'to', 'was', 'what', 'when', 'where',
+  'who', 'will', 'with', 'und', 'www']);
+
+function splitTitleTerms(text) {
+  const words = String(text).match(/[\p{L}\p{N}]+/gu) || [];   // letters/digits only: no boolean operators can get in
+  const ft = [], like = [];
+  for (const w of words) (w.length >= 3 && !FT_STOPWORDS.has(w.toLowerCase()) ? ft : like).push(w);
+  return { ft, like };
+}
+
+// Escape LIKE wildcards in user text so "100%" is searched literally.
+const escapeLike = (s) => String(s).replace(/[\\%_]/g, '\\$&');
 
 // ==========================================
 // PUBLIC CATALOG QUERIES
@@ -70,7 +111,15 @@ export async function searchCatalog(filters, limit, offset) {
     WHERE 1=1
   `;
 
-  if (filters.title) { query += ` AND m.Title LIKE ?`; params.push(`%${filters.title}%`); }
+  if (filters.title) {
+    const { ft, like } = splitTitleTerms(filters.title);
+    if (ft.length) {   // every long word must start a title word: "+silent* +riv*"
+      query += ` AND MATCH(m.Title) AGAINST (? IN BOOLEAN MODE)`;
+      params.push(ft.map((w) => `+${w}*`).join(' '));
+    }
+    for (const w of like) { query += ` AND m.Title LIKE ?`; params.push(`%${w}%`); }
+    if (!ft.length && !like.length) { query += ` AND m.Title LIKE ?`; params.push(`%${escapeLike(filters.title)}%`); }
+  }
   if (filters.creator) {
     query += ` AND EXISTS (
       SELECT 1 FROM MATERIAL_CREATOR mc2
@@ -79,8 +128,9 @@ export async function searchCatalog(filters, limit, offset) {
     )`;
     params.push(`%${filters.creator}%`);
   }
-  if (filters.genre) { query += ` AND m.Genre LIKE ?`; params.push(`%${filters.genre}%`); }
-  if (filters.language) { query += ` AND m.Language LIKE ?`; params.push(`%${filters.language}%`); }
+  // Prefix match ("Sci" finds "Science Fiction"): sargable, so idx_material_genre_year can be used. '%x%' could not.
+  if (filters.genre) { query += ` AND m.Genre LIKE ?`; params.push(`${escapeLike(filters.genre)}%`); }
+  if (filters.language) { query += ` AND m.Language LIKE ?`; params.push(`${escapeLike(filters.language)}%`); }
   if (filters.yearStart) { query += ` AND m.Pub_year >= ?`; params.push(Number(filters.yearStart)); }
   if (filters.yearEnd) { query += ` AND m.Pub_year <= ?`; params.push(Number(filters.yearEnd)); }
   if (filters.type) { query += ` AND m.Material_type = ?`; params.push(filters.type); }
@@ -168,14 +218,14 @@ export async function getMaterialDetails(catalogId) {
 
 export async function processCheckout(catalogId, copyNo, cardNo, employeeId) {
   await tx(async (conn) => {
-    const [copyRows] = await conn.query(`SELECT Status FROM COPY WHERE Catalog_id = ? AND Copy_no = ? FOR UPDATE`, [catalogId, copyNo]);
-    if (copyRows.length === 0) throw new DomainError(400, 'Copy not found.');
-    if (copyRows[0].Status !== 'Available') throw new DomainError(400, `Copy is currently '${copyRows[0].Status}'.`);
-
+    // Lock order is always PATRON -> COPY. `FOR UPDATE OF p` locks only the patron row: a plain
+    // `... JOIN MEMBERSHIP_TYPE ... FOR UPDATE` would also X-lock the (5) MEMBERSHIP_TYPE rows and make
+    // every checkout by every patron of the same type wait for each other.
     const [patronRows] = await conn.query(`
       SELECT p.Membership_type, m.Max_loans, m.Loan_period_days
       FROM PATRON p JOIN MEMBERSHIP_TYPE m ON p.Membership_type = m.Membership_type
       WHERE p.Card_no = ?
+      FOR UPDATE OF p
     `, [cardNo]);
     if (patronRows.length === 0) throw new DomainError(400, 'Patron not found.');
 
@@ -183,6 +233,10 @@ export async function processCheckout(catalogId, copyNo, cardNo, employeeId) {
     if (loanCount[0].active_loans >= patronRows[0].Max_loans) {
       throw new DomainError(400, `Patron has reached the maximum of ${patronRows[0].Max_loans} active loans.`);
     }
+
+    const [copyRows] = await conn.query(`SELECT Status FROM COPY WHERE Catalog_id = ? AND Copy_no = ? FOR UPDATE`, [catalogId, copyNo]);
+    if (copyRows.length === 0) throw new DomainError(400, 'Copy not found.');
+    if (copyRows[0].Status !== 'Available') throw new DomainError(400, `Copy is currently '${copyRows[0].Status}'.`);
 
     try {
       await conn.query(`
@@ -193,6 +247,11 @@ export async function processCheckout(catalogId, copyNo, cardNo, employeeId) {
       // UNIQUE uq_loan_event (Catalog_id, Copy_no, Checkout_date): one loan per copy per calendar day
       if (e.code === 'ER_DUP_ENTRY' && /uq_loan_event/.test(e.sqlMessage)) {
         throw new DomainError(409, 'This copy was already lent out (and returned) today. A copy can be checked out once per day.');
+      }
+      // UNIQUE uq_one_open_loan (generated Open_copy): the schema's safety net. With the D2 locks this should be
+      // unreachable; if a bug or a direct SQL session ever got here, the database still refuses the 2nd open loan.
+      if (e.code === 'ER_DUP_ENTRY' && /uq_one_open_loan/.test(e.sqlMessage)) {
+        throw new DomainError(409, 'This copy already has an open loan.');
       }
       throw e;
     }
@@ -209,10 +268,16 @@ export async function processCheckout(catalogId, copyNo, cardNo, employeeId) {
 
 export async function processReturn(catalogId, copyNo) {
   return tx(async (conn) => {
+    // Same lock order as checkout (COPY before LOAN), so a return and a checkout of one copy queue up
+    // on the COPY row instead of deadlocking; two simultaneous returns of one copy are serialized here too.
+    const [copyRows] = await conn.query(`SELECT Status FROM COPY WHERE Catalog_id = ? AND Copy_no = ? FOR UPDATE`, [catalogId, copyNo]);
+    if (copyRows.length === 0) throw new DomainError(400, 'Copy not found.');
+
     const [activeLoans] = await conn.query(`
       SELECT l.Loan_id, l.Due_date, m.Daily_fine_rate
       FROM LOAN l JOIN PATRON p ON l.Card_no = p.Card_no JOIN MEMBERSHIP_TYPE m ON p.Membership_type = m.Membership_type
-      WHERE l.Catalog_id = ? AND l.Copy_no = ? AND l.Return_date IS NULL FOR UPDATE
+      WHERE l.Catalog_id = ? AND l.Copy_no = ? AND l.Return_date IS NULL
+      FOR UPDATE OF l
     `, [catalogId, copyNo]);
     if (activeLoans.length === 0) throw new DomainError(400, 'No active loan found.');
     const loan = activeLoans[0];
@@ -643,9 +708,9 @@ export async function getLoanMonths() {
   return rows[0];
 }
 
-// NOTE (kept as the baseline for the C5 rewrite exercise): DATE_FORMAT(column) = 'YYYY-MM' is not sargable,
-// so an index on LOAN.Checkout_date cannot be used. The range form `Checkout_date >= first-of-month AND
-// Checkout_date < first-of-next-month` is the rewrite.
+// C5 rewrite. The baseline was `WHERE DATE_FORMAT(l.Checkout_date, '%Y-%m') = ?`: a function wrapped around the
+// column is not sargable, so no index on Checkout_date could be used. The function is now applied to the constant
+// instead, giving a half-open range that idx_loan_checkout (Checkout_date, Catalog_id) can serve.
 export async function getTopTitles(month) {
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(month || ''))) throw new DomainError(400, 'Choose a month (YYYY-MM).');
   const [rows] = await pool.query(`
@@ -653,11 +718,12 @@ export async function getTopTitles(month) {
            COUNT(l.Loan_id) AS loans
     FROM LOAN l
     JOIN MATERIAL m ON l.Catalog_id = m.Catalog_id
-    WHERE DATE_FORMAT(l.Checkout_date, '%Y-%m') = ?
+    WHERE l.Checkout_date >= STR_TO_DATE(CONCAT(?, '-01'), '%Y-%m-%d')
+      AND l.Checkout_date <  DATE_ADD(STR_TO_DATE(CONCAT(?, '-01'), '%Y-%m-%d'), INTERVAL 1 MONTH)
     GROUP BY m.Catalog_id, m.Title, m.Material_type, m.Genre
     ORDER BY loans DESC, m.Title ASC, m.Catalog_id ASC
     LIMIT 10
-  `, [month]);
+  `, [month, month]);
   return { month, data: rows };
 }
 

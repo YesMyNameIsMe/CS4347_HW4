@@ -220,9 +220,14 @@ CREATE TABLE LOAN (
     Copy_no       INT UNSIGNED NOT NULL,
     Card_no       INT UNSIGNED NOT NULL,
     Employee_id   INT UNSIGNED NULL,
+    -- D3 safety net: at most one OPEN loan (Return_date IS NULL) per copy. MySQL has no partial indexes, but a
+    -- UNIQUE index ignores NULLs: open loans get the key 'catalog#copy', returned loans get NULL (never collide).
+    Open_copy     VARCHAR(24)  GENERATED ALWAYS AS
+                      (IF(Return_date IS NULL, CONCAT(Catalog_id, '#', Copy_no), NULL)) STORED,
     PRIMARY KEY (Loan_id),
     -- Candidate key from Part C: (Catalog_id, Copy_no, Checkout_date) -> rest
     CONSTRAINT uq_loan_event UNIQUE (Catalog_id, Copy_no, Checkout_date),
+    CONSTRAINT uq_one_open_loan UNIQUE (Open_copy),
     -- Rule: a loan’s due date is after its checkout date, and a return date (if any) is not before the checkout date.
     CONSTRAINT ck_loan_due    CHECK (Due_date > Checkout_date),
     CONSTRAINT ck_loan_return CHECK (Return_date IS NULL OR Return_date >= Checkout_date),
@@ -333,4 +338,3 @@ BEGIN
 END$$
 
 DELIMITER ;
-
