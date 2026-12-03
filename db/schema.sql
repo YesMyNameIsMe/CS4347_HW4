@@ -263,13 +263,20 @@ CREATE TABLE DIGITAL_ACCESS (
     Catalog_id  INT UNSIGNED NOT NULL,
     Start_date  DATE         NOT NULL,
     End_date    DATE         NULL,
-    Access_type VARCHAR(30),
+    Access_type VARCHAR(30)  NOT NULL, -- added NOT NULL
+
     PRIMARY KEY (Card_no, Catalog_id, Start_date),
+-- ADDED: Restricts Access_type to the three permitted values.
+    CONSTRAINT ck_digital_access_type CHECK
+        (Access_type IN ('Borrow', 'Download', 'Stream')),
+-- ADDED: Ensures the end date is not earlier than the start date.
+    CONSTRAINT ck_digital_access_dates CHECK
+        (End_date IS NULL OR End_date >= Start_date),
+
     CONSTRAINT fk_digital_access_patron FOREIGN KEY (Card_no)
-        -- ON DELETE CASCADE: access episodes belong to the patron's account.
         REFERENCES PATRON (Card_no) ON DELETE CASCADE,
+
     CONSTRAINT fk_digital_access_material FOREIGN KEY (Catalog_id)
-        -- ON DELETE CASCADE: access to a removed title is no longer meaningful.
         REFERENCES MATERIAL (Catalog_id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -279,6 +286,10 @@ CREATE TABLE RESERVATION (
     Date_placed DATE         NOT NULL,
     Status      VARCHAR(12)  NOT NULL DEFAULT 'Pending',
     PRIMARY KEY (Card_no, Catalog_id, Date_placed),
+     -- ADDED: Restricts reservation status to the five permitted values.
+    CONSTRAINT ck_reservation_status CHECK
+        (Status IN ('Pending', 'Ready', 'Fulfilled', 'Cancelled', 'Expired')),
+    
     CONSTRAINT fk_res_patron FOREIGN KEY (Card_no)
         -- ON DELETE CASCADE: a reservation is comes from the patron so it should go if its account disappears. 
         REFERENCES PATRON (Card_no) ON DELETE CASCADE,
