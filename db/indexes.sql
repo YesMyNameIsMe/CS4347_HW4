@@ -8,7 +8,8 @@ CREATE INDEX idx_loan_overdue ON LOAN (Return_date, Due_date);
 
 -- Checkout loan count and patron dashboard: WHERE Card_no = ? AND Return_date IS NULL [ORDER BY Due_date, Loan_id].
 -- COUNT(*) is answered from the index alone (covering, "Using index"); the dashboard needs no sort.
--- It starts with Card_no, so InnoDB may drop the automatic fk_loan_patron index as redundant.
+-- Starts with Card_no, so this composite index can also support the LOAN foreign key to PATRON.
+-- Check SHOW INDEX to see whether a separate single-column foreign-key index is still present.
 CREATE INDEX idx_loan_card_open ON LOAN (Card_no, Return_date, Due_date);
 
 -- Top-10 titles per month: a range on Checkout_date, grouped by Catalog_id (covering for the aggregation).
